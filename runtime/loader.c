@@ -67,7 +67,13 @@ void dread_aspect_window(void){
   u32 bw, bh, w, h; memcpy(&bw,g_aw_base,4); memcpy(&bh,g_aw_base+4,4); g_aspect_window=1;
   if(!aspect_window_size(ww>0? (u32)ww : 0,wh>0? (u32)wh : 0,bw,bh,&w,&h) || (w==bw && h==bh)){ LOG("aspect: window %dx%d, base stays %ux%u\n",ww,wh,bw,bh); return; }
   memcpy(g_aw_base,&w,4); memcpy(g_aw_base+4,&h,4);
-  LOG("aspect: window %dx%d, base %ux%u (was %ux%u)%s\n",ww,wh,w,h,bw,bh,(w==AW_MAX || h==AW_MAX)? ", scaled: past the texture limit" : ""); }
+  LOG("aspect: window %dx%d, base %ux%u (was %ux%u)%s\n",ww,wh,w,h,bw,bh,(w==AW_MAX || h==AW_MAX)? ", scaled: past the texture limit" : "");
+  { extern void snxvk_res_recap(void); snxvk_res_recap(); } }   /* Native Vulkan capped its resolution before this base was written */
+
+/* aspect=window: the base render size the game has now, what dread_aspect_window wrote (the game's own 1600x900 before
+   it runs, or when the window has the base's shape). 0 = aspect=window is not in use. swr_res_cap (gpu_gl.c) limits the
+   resolution scale from it */
+int dread_aspect_window_base(u32* w, u32* h){ if(!g_aw_base) return 0; memcpy(w,g_aw_base,4); memcpy(h,g_aw_base+4,4); return *w && *h; }
 
 static int load_one(const SwrModInfo* mi){
   char p[1200]; u64 fsz=0; u8* f=NULL;
