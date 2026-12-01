@@ -636,6 +636,7 @@ static std::vector<Opt> build_options() {
     I("stick_sensitivity", "Input", "Controls", "Stick sensitivity", LIVE_YES, "100", 25, 300, 5, "Percent. Above 100 the sticks reach full tilt sooner; below 100 they move more finely.");
     I("stick_deadzone_right", "Input", "Controls", "Right stick dead zone", LIVE_YES, "", -500, 20000, 500, "Same as left stick: Stick dead zone sets both sticks. Any other value: the right stick's own, and Stick dead zone sets the left stick only.");
     o.back().empty_label = "Same as left stick";
+    I("auto_repeat_rate", "Input", "Controls", "Auto-repeat speed", LIVE_YES, "10", 2, 15, 1, "Presses per second while an auto-repeat button is held.");
     I("stick_sensitivity_right", "Input", "Controls", "Right stick sensitivity", LIVE_YES, "", 20, 300, 5, "Same as left stick: Stick sensitivity sets both sticks. Any other value: the right stick's own, and Stick sensitivity sets the left stick only.");
     o.back().empty_label = "Same as left stick";
     B("stick_snapback", "Input", "Controls", "Ignore stick snap-back", LIVE_YES, "0", "When you let go of the left stick it can spring past the centre for a moment, which turns Samus around. On: that bounce is ignored for 60 ms after a release.");

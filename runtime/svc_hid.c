@@ -73,8 +73,11 @@ static void dpad_move(u64* btn, i32* lx, i32* ly, i32 rx, i32 ry){
    press holds the button down for the game, the next press lets it go. Keyboard, mouse and controller alike: it works
    on the game's buttons after controller_map. While a menu is open (the in-game menu, or the game's own: title, file
    select, pause, map, dialogs; main.c swr_game_menu) the buttons pass through as pressed, and opening one lets go of
-   every held button */
-static u64 g_opt_toggle_btn;
+   every held button.
+   [Input] auto_repeat_buttons (the same names) and auto_repeat_rate: while one of these is down (held, or held by
+   toggle_buttons) the game sees it pressed and let go auto_repeat_rate times a second, starting with a press, for
+   prompts that ask for fast presses. It stops while a menu is open: there the button passes through as held */
+static u64 g_opt_toggle_btn, g_opt_repeat_btn; static int g_opt_repeat_rate=10;
 static u64 buttons_parse(const char* v){
   static const struct { const char* n; int bit; } N[]={{"a",0},{"b",1},{"x",2},{"y",3},{"lstick",4},{"rstick",5},{"l",6},{"r",7},{"zl",8},{"zr",9}};
   u64 m=0;
@@ -84,22 +87,30 @@ static u64 buttons_parse(const char* v){
     for(unsigned j=0;j<sizeof N/sizeof *N;j++) if(!strcmp(t,N[j].n)) m|=1ull<<N[j].bit; }
   return m; }
 static u64 hold_assist(u64 b){
-  extern int ov_is_open(void), swr_game_menu(void);
-  static u64 prev, latched;
+  extern int ov_is_open(void), swr_game_menu(void); extern u64 plat_ns(void);
+  static u64 prev, latched, repeating, rep_t0[10];
   u64 down=b;
-  if(!g_opt_toggle_btn){ latched=0; prev=down; return b; }
+  if(!g_opt_toggle_btn && !g_opt_repeat_btn){ latched=repeating=0; prev=down; return b; }
   if(ov_is_open() || swr_game_menu()){
     if(latched){ LOG("input: menu open, toggled buttons let go (%llx)\n",(unsigned long long)latched); latched=0; }
-    prev=down; return b; }
+    repeating=0; prev=down; return b; }
   latched^= down & ~prev & g_opt_toggle_btn;   /* a press flips the button */
   latched&= g_opt_toggle_btn;                   /* a button taken off the list lets go */
   prev=down;
-  return (b & ~g_opt_toggle_btn) | latched; }
+  b=(b & ~g_opt_toggle_btn) | latched;
+  if(g_opt_repeat_btn){ u64 now=plat_ns(), half=500000000ull/(u64)g_opt_repeat_rate;
+    for(int i=0;i<10;i++){ u64 m=1ull<<i;
+      if(!(g_opt_repeat_btn&m) || !(b&m)){ repeating&=~m; continue; }
+      if(!(repeating&m)){ repeating|=m; rep_t0[i]=now; }   /* starts with a press */
+      if((now-rep_t0[i])/half&1) b&=~m; } }
+  return b; }
 /* ini keys of the controls above (main.c ini_apply hands them on). 1 = the key is one of them */
 int hid_ini(const char* k, const char* v){
   if(!strcmp(k,"stick_deadzone_right")){ g_opt_deadzone_r= *v? atoi(v) : -1; if(*v && g_opt_deadzone_r<0) g_opt_deadzone_r=0; if(g_opt_deadzone_r>30000) g_opt_deadzone_r=30000; }
   else if(!strcmp(k,"stick_sensitivity_right")){ g_opt_stick_sens_r= *v? atoi(v) : -1; if(*v && g_opt_stick_sens_r<25) g_opt_stick_sens_r=25; if(g_opt_stick_sens_r>300) g_opt_stick_sens_r=300; }
   else if(!strcmp(k,"toggle_buttons")) g_opt_toggle_btn=buttons_parse(v);
+  else if(!strcmp(k,"auto_repeat_buttons")) g_opt_repeat_btn=buttons_parse(v);
+  else if(!strcmp(k,"auto_repeat_rate")){ g_opt_repeat_rate=atoi(v); if(g_opt_repeat_rate<2) g_opt_repeat_rate=2; if(g_opt_repeat_rate>15) g_opt_repeat_rate=15; }
   else return 0;
   return 1; }
 /* test only: SWR_TEST_TRACE_PAD=1 logs player 1's state as the game gets it (buttons, left and right stick) on every
