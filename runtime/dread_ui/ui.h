@@ -91,6 +91,9 @@ bool row_button(const char* id, const char* label, const char* value = nullptr, 
 void row_text(const char* label, const char* value, ImU32 col = 0);
 // a row of small buttons (presets); returns the index picked this frame or -1. active = the one drawn as selected (-1 none)
 int row_chips(const char* id, const char* label, const std::vector<std::string>& items, int active, const char* tag = nullptr);
+// toggle_buttons (svc_hid.c): one on/off row per game button that the list can hold. list = the comma-separated names;
+// true when a row changed it
+bool row_button_list(const char* id, std::string& list);
 void help_text(const char* s);
 void warn_text(const char* s);   // help_text in red
 void section(const char* title);
