@@ -25,7 +25,11 @@ extern u64 plat_ns(void);
 extern int skip_prompt_rgba(u8** px, int* w, int* h, int* tw);   /* gpu_gl.c: the prompt in the game's font */
 static float g_ovl_alpha;
 /* the present pass runs for HDR output, anti-aliasing, the FPS counter or the skip prompt (renderer.c show) */
-int vk_present_pass_wanted(void) { return g_vk_sc_hdr || g_opt_aa || swr_sharp() > 0 || g_opt_show_fps || g_skip_prompt || g_ovl_alpha > 0; }
+extern int swr_pic(float v[4]); /* gpu_gl.c: the picture step (colour filter), 0 = all rows at their defaults */
+int vk_present_pass_wanted(void) {
+    float p[4];
+    return g_vk_sc_hdr || g_opt_aa || swr_sharp() > 0 || g_opt_show_fps || g_skip_prompt || g_ovl_alpha > 0 || swr_pic(p);
+}
 
 static VkImage g_mid;
 static VmaAllocation g_mid_mem;
@@ -59,7 +63,7 @@ static int layout_make(void) {
                                           .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT}};
     VkDescriptorSetLayoutCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = b};
-    VkPushConstantRange pc = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 68};
+    VkPushConstantRange pc = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 84};
     VkPipelineLayoutCreateInfo lci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
                                       .setLayoutCount = 1,
                                       .pSetLayouts = &g_dsl,
@@ -265,8 +269,10 @@ void vk_hdr_resolve(VkCommandBuffer cb, VkImage sc) {
         float paper, peak, mode, aa, out_srgb, knee;
         float ox, oy, ow, oh, oa, hold, bx, by, bw, bh;
         float sharp; /* SWR: 0 off, else 0..1 (ini sharpening / 100) */
+        float pic[4]; /* SWR: the picture step (gpu_gl.c swr_pic), all 0 = skipped */
     } pc = {(float)paper, (float)peak, (float)g_vk_sc_hdr, g_opt_aa ? 1.0f : 0.0f, g_vk.sc_srgb ? 1.0f : 0.0f, 0.75f};
     pc.sharp = swr_sharp() > 0 ? (float)swr_sharp() / 100.0f : 0.0f;
+    swr_pic(pc.pic);
     if (g_ovl_state == 1) { /* SWR: first use: the prompt image to the GPU, in this frame's commands */
         VkBuffer sb; u64 so; u64 n = (u64)g_ovl_w * g_ovl_h * 4;
         u8* dst = vk_stage(n, 16, &sb, &so);
