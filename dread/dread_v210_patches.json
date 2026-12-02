@@ -624,6 +624,33 @@
     ]
    ]
   },
+  "code_146.c": {
+   "pristine": "b1b32293fb2c05902e77bfd6a8c01933e6ec993f41f82ba156209b18b75a76b8",
+   "result": "05e0ec4118759a4e297335e9510541221ff4ef63aa9ed0682da0f2a094c67553",
+   "hunks": [
+    [
+     898,
+     898,
+     [
+      "/* SWR screen_shake (runtime/assists.c): F_90E9804(camera FX player, effect) starts a camera effect: presets by name (Lua",
+      "   PlayCameraFXPreset, F_8E088B0), animation events and impacts. With shake off (swr_shake_off 1) an effect of one of the",
+      "   six shake classes is not started. Their vtables (the object's first word): 9CB6BE8 CCameraFX_CrossShake, 9CB6C48",
+      "   _MotionShake, 9CB6CA8 _RandShake, 9CB6D08 _RotationShake, 9CB6D68 _Shake, 9A738C8 _OscillationShake (each follows its",
+      "   class's reflection setup: F_90F60D4, F_90F68D4, F_90F71A4, F_90F7C94, F_90F8614, F_876C044). Other camera effects",
+      "   (CCameraFX_SteadyCamera) and the camera itself are unchanged */",
+      "SWR_EXPORT volatile int swr_shake_off;",
+      "static int swr_is_shake(u64 vt){ switch(vt){ case 0x9CB6BE8: case 0x9CB6C48: case 0x9CB6CA8: case 0x9CB6D08: case 0x9CB6D68: case 0x9A738C8: return 1; } return 0; }"
+     ]
+    ],
+    [
+     902,
+     902,
+     [
+      " if(UNLIKELY(swr_shake_off) && c->x[1] && swr_is_shake(RD64(c->x[1]))){ c->x[0]=1; c->pc=c->x[30]; return; }   /* SWR screen_shake off: not started */"
+     ]
+    ]
+   ]
+  },
   "code_148.c": {
    "pristine": "39d599bb7082439bed01b005d2cf0a6cf95db4ace29283b43e39f55f72674195",
    "result": "70823a43e102c62f4d15ea00df3581e7d2afb0c56d1d9016dbdc820aceba4a12",
