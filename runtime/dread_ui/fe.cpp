@@ -987,6 +987,7 @@ static void page_advanced() {
 #else
       help_text("Start the game with --launcher to see this screen again."); }
 #endif
+    draw_opt("continue");
     section("FILES");
 #ifdef _WIN32
     if (row_button("##ini", "Open the settings file in Notepad", "OPEN"))
