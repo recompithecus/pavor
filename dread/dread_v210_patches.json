@@ -556,6 +556,26 @@
     ]
    ]
   },
+  "code_125.c": {
+   "pristine": "d24016ca0104637dbbad449263dee2417f2f1e973b3a5e8ced16856c8f0559fd",
+   "result": "e8fc0537b4b9ac16bd0c56c56db9892f339bcc47481b38e7e7729e5d6aed9b9d",
+   "hunks": [
+    [
+     32956,
+     32956,
+     [
+      "extern volatile int swr_hud_mode;   /* SWR hud_mode (code_154.c) */"
+     ]
+    ],
+    [
+     33059,
+     33059,
+     [
+      " if(UNLIKELY(swr_hud_mode==1)) c->x[0]=1;   /* SWR hud_mode (code_154.c): Hidden hides the minimap view too */"
+     ]
+    ]
+   ]
+  },
   "code_127.c": {
    "pristine": "85c70563edb6e3e593b5de9e71f32bc2416e1cb5a1066971c8dd96a0e023beb7",
    "result": "9e65e8ffc05ac3dcca4f1c84966569f0616aa51eae0b4120ef88aab51cf5e1e6",
@@ -672,7 +692,7 @@
   },
   "code_150.c": {
    "pristine": "e653615f19899bde6a851c9f0f616f0993e957b3fb9894f4542bcf4aac79d464",
-   "result": "f4fd9df341b5c3280c499c98666c0366dd42b0c56ab69eb767fcf1aad13b9a0e",
+   "result": "4dde22eb4d4c543e1dd36d411242081b0bcf72c8207566d337200bf2622c7bfd",
    "hunks": [
     [
      10102,
@@ -682,13 +702,16 @@
       "/* SWR cheats: is this life component Samus's? Found as the game finds her (F_8DF1788 on the game object, life at +448) */",
       "static int swr_samus_life(u8* const M, u64 life){",
       "  u64 g=RD64(RD64(164360192+136)), t= g? RD64(g+10680) : 0, p= t? RD64(t+16) : 0;",
-      "  return p && RD64(p+448)==life; }"
+      "  return p && RD64(p+448)==life; }",
+      "/* SWR damage_taken (runtime/assists.c): percent of the damage Samus takes, 100 = the game's own */",
+      "SWR_EXPORT volatile int swr_damage_pct=100;"
      ]
     ],
     [
      10154,
      10155,
      [
+      " if(UNLIKELY(swr_damage_pct!=100) && swr_samus_life(M,c->x[20])) SETS(0,c->v[0].f[0]*(f32)swr_damage_pct*0.01f);   /* SWR damage_taken: Samus's hit scaled */",
       " SETS(0,(UNLIKELY(swr_cheats&8u) && swr_samus_life(M,c->x[20]))? c->v[1].f[0] : c->v[1].f[0]-c->v[0].f[0]);   /* SWR cheats: Samus's energy doesn't go down */"
      ]
     ]
@@ -719,8 +742,40 @@
   },
   "code_154.c": {
    "pristine": "64bcbf7ee0b0fcc6b042888bad3ec0c4bbd32c8690832de1b41171cd8d2fbe8d",
-   "result": "dde3b6ffcfeddc5741c5cd2c000da8dcbe2c2c89f84a2a341b090d97fe09e888",
+   "result": "12cdb5a190d02b6acd831d67dacff2882ef98299b60761df0d7a8a0693c3d4aa",
    "hunks": [
+    [
+     28255,
+     28255,
+     [
+      "/* SWR hud_mode (runtime/assists.c): F_91E6558 is the HUD's per-frame update. It reads the HUD's force-visibility state",
+      "   (+1184; 0 = the game decides, 1 or 3 = shown, other values = hidden) and fades the HUD in or out (F_91E6E50) when the",
+      "   result changes. Hidden (1) makes that state read as hidden, so the HUD fades out as in a cutscene. Dialogue, item",
+      "   messages, the map and the menus are other screens and stay. 0 = the game's own HUD */",
+      "SWR_EXPORT volatile int swr_hud_mode;"
+     ]
+    ],
+    [
+     28336,
+     28337,
+     [
+      " c->x[8]=(u64)(UNLIKELY(swr_hud_mode==1)? 2u : RD32((c->x[19]+1184)));   /* SWR hud_mode: Hidden reads as the forced-hidden state */"
+     ]
+    ],
+    [
+     28423,
+     28424,
+     [
+      " c->x[20]=(u64)((u32)(UNLIKELY(swr_hud_mode==1)? 0 : 1));   /* SWR hud_mode: Hidden never shows the HUD */"
+     ]
+    ],
+    [
+     28487,
+     28487,
+     [
+      " if(UNLIKELY(swr_hud_mode==1)) c->x[0]=1;   /* SWR hud_mode: Hidden turns the minimap off, as Game.EnableMinimap(false) does */"
+     ]
+    ],
     [
      30096,
      30096,
