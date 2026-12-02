@@ -392,9 +392,9 @@ static void ini_apply(const char* k, const char* v){
     else if(!strcmp(k,"sharpening")){ extern int g_opt_sharp; g_opt_sharp=atoi(v); if(g_opt_sharp<0) g_opt_sharp=0; if(g_opt_sharp>100) g_opt_sharp=100; }   /* gpu_gl.c present pass, snxvk hdr.c */   /* FXAA: gpu_gl.c present pass, snxvk hdr.c */
     else if(!strcmp(k,"show_fps")) g_opt_show_fps=atoi(v)!=0;   /* FPS counter, live */
     else if(!strcmp(k,"colour_filter")){ extern int g_opt_cfilter; g_opt_cfilter= !strcmp(v,"protanopia")? 1 : !strcmp(v,"deuteranopia")? 2 : !strcmp(v,"tritanopia")? 3 : 0; }   /* gpu_gl.c picture step, snxvk hdr.c; live */
-    else if(!strcmp(k,"brightness")){ extern int g_opt_bright; g_opt_bright=atoi(v); if(g_opt_bright<50) g_opt_bright=50; if(g_opt_bright>150) g_opt_bright=150; }   /* gpu_gl.c picture step; live */
+    else if(!strcmp(k,"brightness")){ extern int g_opt_bright; g_opt_bright=atoi(v); if(g_opt_bright<50) g_opt_bright=50; if(g_opt_bright>150) g_opt_bright=150; }   /* gpu_gl.c picture step, snxvk hdr.c; live */
+    else if(!strcmp(k,"contrast")){ extern int g_opt_contrast; g_opt_contrast=atoi(v); if(g_opt_contrast<50) g_opt_contrast=50; if(g_opt_contrast>150) g_opt_contrast=150; }   /* gpu_gl.c picture step, snxvk hdr.c; live */
     else if(!strcmp(k,"flash_damping")){ extern int g_opt_flash; g_opt_flash=atoi(v)!=0; }   /* gpu_gl.c picture step, snxvk hdr.c; live */
-    else if(!strcmp(k,"contrast")){ extern int g_opt_contrast; g_opt_contrast=atoi(v); if(g_opt_contrast<50) g_opt_contrast=50; if(g_opt_contrast>150) g_opt_contrast=150; }
 #ifndef SWR_NO_SKIPCUT
     else if(!strcmp(k,"skip_cutscenes")){ g_opt_skip_cut=atoi(v)!=0; env_switch("SWR_SKIP_CUTSCENES",g_opt_skip_cut); }   /* read by the game DLL (code_141.c F_906E2A0), live */
 #endif

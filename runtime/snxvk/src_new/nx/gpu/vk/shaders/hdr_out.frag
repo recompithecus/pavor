@@ -9,7 +9,9 @@
 // blended into the display-encoded picture before any HDR step, with its hold bar drawn here.
 layout(set = 0, binding = 0) uniform sampler2D img;
 layout(set = 0, binding = 1) uniform sampler2D ovl;
+#ifdef SWR_PICTURE
 layout(set = 0, binding = 2) readonly buffer FD { vec4 st; } fd; // SWR: flash damping's measure (flash.comp)
+#endif
 layout(push_constant) uniform PC {
     float paper;    // nits for SDR white
     float peak;     // nits the brightest highlight reaches
@@ -22,7 +24,9 @@ layout(push_constant) uniform PC {
     float hold;           // hold progress 0..1
     float bx, by, bw, bh; // hold bar rectangle
     float sharp;          // SWR: sharpening 0 off .. 1 (contrast-adaptive, like AMD CAS)
-    float pf, pb, pk, pd; // SWR: the picture step (runtime gpu_gl.c swr_pic, PIC_GLSL); all 0 = skipped
+#ifdef SWR_PICTURE
+    float pf, pb, pk, pd; // SWR: the picture step (runtime gpu_gl.c swr_pic, PIC_GLSL)
+#endif
 } pc;
 layout(location = 0) out vec4 o;
 
@@ -87,9 +91,11 @@ vec3 cas(vec3 c, vec3 n, vec3 s, vec3 e, vec3 w, float k) {
     return clamp((c + (n + s + e + w) * wt) / (1.0 + 4.0 * wt), 0.0, 1.0);
 }
 
-// SWR picture rows, a copy of the runtime's PIC_GLSL (gpu_gl.c), which explains them. p.x colour filter: 0 off,
-// 1 protanopia, 2 deuteranopia, 3 tritanopia (daltonize); p.y brightness (power curve exponent - 1); p.z contrast
-// (S-curve exponent - 1);
+#ifdef SWR_PICTURE
+// SWR picture rows (hdr_pic_spv.h: this file built with SWR_PICTURE defined; without it, the pass as it was), a copy
+// of the runtime's PIC_GLSL (gpu_gl.c), which explains them; pc.pf..pd = its vec4 pic:
+// p.x colour filter: 0 off, 1 protanopia, 2 deuteranopia, 3 tritanopia (daltonize)
+// p.y brightness (power curve exponent - 1); p.z contrast (S-curve exponent - 1)
 // p.w 1 = flash damping, with the gain flash.comp left
 vec3 pic_lin(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c)); }
 vec3 pic_enc(vec3 c) { return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c)); }
@@ -109,6 +115,7 @@ vec3 picture(vec3 c, vec4 p, float gain) {
     }
     return c;
 }
+#endif
 
 vec3 srgb_to_linear(vec3 c) {
     return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
@@ -126,8 +133,10 @@ void main() {
         c = cas(c, texelFetch(img, clamp(q + ivec2(0, -1), ivec2(0), m), 0).rgb, texelFetch(img, clamp(q + ivec2(0, 1), ivec2(0), m), 0).rgb,
                 texelFetch(img, clamp(q + ivec2(1, 0), ivec2(0), m), 0).rgb, texelFetch(img, clamp(q + ivec2(-1, 0), ivec2(0), m), 0).rgb, pc.sharp);
     }
+#ifdef SWR_PICTURE
     vec4 pic = vec4(pc.pf, pc.pb, pc.pk, pc.pd);
     if (pic != vec4(0.0)) c = picture(c, pic, pic.w > 0.5 ? fd.st.y : 1.0);
+#endif
     if (pc.oa > 0.0) {
         vec2 f = gl_FragCoord.xy;
         if (f.x >= pc.ox && f.y >= pc.oy && f.x < pc.ox + pc.ow && f.y < pc.oy + pc.oh) {
