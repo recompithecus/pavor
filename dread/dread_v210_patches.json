@@ -544,7 +544,7 @@
   },
   "code_096.c": {
    "pristine": "320ec4bce55f02b1c53f67893f2e1820e6819a781b3dbb024757a2c2f65ad5a6",
-   "result": "2a5348e9b1dad70b683871e73be6abed6ae4ccea97069c03a881f79258c9ba48",
+   "result": "c817632aac216fe6642456044fc988e323354a73f37d1618f0fc6c1ad3c29539",
    "hunks": [
     [
      1,
@@ -570,6 +570,7 @@
       "    if(swr_gs_v[j].t<ot){ ot=swr_gs_v[j].t; old=j; } }",
       "  if(!make) return 0;",
       "  swr_gs_key[old]=a; swr_gs_v[old].f=1.0f; swr_gs_v[old].off=0.0f; swr_gs_v[old].A=0.0f; swr_gs_v[old].ex=0; swr_gs_v[old].has=0; swr_gs_v[old].t=swr_gs_now; return &swr_gs_v[old]; }",
+      "u64 swr_lab_g[64]; u32 swr_lab_n; int swr_lab_rec;   /* H: glyph objects composed during a label layout at Normal size (code_154.c) */",
       "static u64 swr_gs_upar; static f32 swr_gs_uf; static int swr_gs_uax;",
       "static int swr_gs_axis(CPU* RESTRICT c, float* k){   /* -1: nothing to do */",
       "  u8* const M=c->mem;",
@@ -592,7 +593,7 @@
       "  f32* op=(f32*)MP(out+8+4*ax); f32* os=(f32*)MP(out+0x14+4*ax); float osc=*(f32*)MP(out+0x1C+4*ax);",
       "  SwrGs* ps=swr_gs_slot(par,0); float pf= ps && ps->f>0.0f && ps->f<1.0f? ps->f : 1.0f;",
       "  float pp=*(f32*)MP(par+8+4*ax), pw=(*(f32*)MP(par+0x14+4*ax))*(*(f32*)MP(par+0x1C+4*ax)), w=(*os)*osc;",
-      "  if(glyph) return;",
+      "  if(glyph){ if(swr_lab_rec && swr_lab_n<64) swr_lab_g[swr_lab_n++]=out-0x38; return; }   /* H: glyphs laid out for code_154.c swr_lab_exit */",
       "  swr_gs_now++; SwrGs* g=swr_gs_slot(out,1);",
       "  if(pos || !g->has){ g->off=*op-pp; g->has=1; }   /* the game's own offset from its parent, kept for the frames it does not recompute it */",
       "  float x=pp+g->off, f=1.0f, A=0.0f;",
@@ -805,7 +806,7 @@
   },
   "code_154.c": {
    "pristine": "64bcbf7ee0b0fcc6b042888bad3ec0c4bbd32c8690832de1b41171cd8d2fbe8d",
-   "result": "252444783381e3cc863dcc9094686a0f0ad40ae2c04f0ab31239e2b0993c24dc",
+   "result": "8e1fb958f323216a44b9cd53007fbbba53bcdc09f0911fa6aa5679b7ae9a33bd",
    "hunks": [
     [
      1,
@@ -833,8 +834,8 @@
       "   left of it (spike 7); not solved.",
       "   Labels: F_91F1768 lays a label's text out, and measures it at the label's world scale. A label in the doubled",
       "   group laid out at G is placed wrong in its box (a count that changes during Double), so for that call the label's",
-      "   world scale reads the game's own, and the group is refreshed on the next frame: the text is laid out as at Normal",
-      "   and the game magnifies it with the group */",
+      "   world scale reads the game's own, and at its end the glyphs it composed are composed again on the label's world:",
+      "   the text is laid out as at Normal and magnified with the group */",
       "void swr_gs_exempt(u64 world); void swr_gs_shape(CPU* RESTRICT c, float* kx, float* ky);",
       "void F_91D3E40(CPU* RESTRICT c, u64 e);",
       "extern volatile int swr_gui_shape;",
@@ -909,15 +910,16 @@
       "static void swr_mm_enter(CPU* RESTRICT c){",
       "  u8* const M=c->mem; if(!swr_gui_shape) return; u64 p=RD64(c->x[0]+0x2C8); if(!p) return; u64 obj=RD64(p+0x10); if(obj) swr_gs_exempt(obj+0x38); }",
       "/* F_91F1768 (H): a label's text layout. x0 = the label; its world at +56, its own scale at +148 */",
-      "static u64 swr_lab_o; static f32 swr_lab_k[2];",
+      "static u64 swr_lab_o; static f32 swr_lab_k[2]; extern u64 swr_lab_g[64]; extern u32 swr_lab_n; extern int swr_lab_rec;",
       "static void swr_lab_enter(CPU* RESTRICT c){",
       "  u8* const M=c->mem; swr_lab_o=0; float G=swr_hud_g(); if(!(G>1.0f)) return;",
       "  u64 o=c->x[0]; f32* ok=(f32*)MP(o+56+28); float pk=*(f32*)MP(o+148);",
       "  if(!(pk>0.0f) || fabsf(ok[0]/pk-G)>0.01f) return;   /* its world scale is G over its own: it is in the doubled group */",
-      "  swr_lab_o=o; swr_lab_k[0]=ok[0]; swr_lab_k[1]=ok[1]; ok[0]/=G; ok[1]/=G; }",
+      "  swr_lab_o=o; swr_lab_k[0]=ok[0]; swr_lab_k[1]=ok[1]; ok[0]/=G; ok[1]/=G; swr_lab_n=0; swr_lab_rec=1; }",
       "static void swr_lab_exit(CPU* RESTRICT c){",
-      "  u8* const M=c->mem; if(!swr_lab_o) return; f32* ok=(f32*)MP(swr_lab_o+56+28); ok[0]=swr_lab_k[0]; ok[1]=swr_lab_k[1]; swr_lab_o=0;",
-      "  if(!swr_hud_again) swr_hud_again=swr_hud_frame+1; swr_hud_labs++; }"
+      "  u8* const M=c->mem; if(!swr_lab_o) return; f32* ok=(f32*)MP(swr_lab_o+56+28); ok[0]=swr_lab_k[0]; ok[1]=swr_lab_k[1]; swr_lab_o=0; swr_lab_rec=0;",
+      "  for(u32 i=0;i<swr_lab_n;i++){ u64 g=swr_lab_g[i]; WR8(g+387,1); WR32(g+324,RD32(g+324)|1u); swr_hud_call(c,g,0x91D3E40ull,0); }   /* the glyphs, composed again on the label's own world */",
+      "  swr_lab_n=0; swr_hud_labs++; }"
      ]
     ],
     [
