@@ -65,14 +65,16 @@ static u64 g_t0;
    opens and again when a file's menu opens (svc_fs.c continue_note_save). No direction is pressed once a file's menu
    can be open, so NEW GAME is never reached; an empty slot's menu reads nothing, so it gets no second A. It stops for good
    on any button the player presses, when a save is loaded (swr_scenario_seen), or when a step waits too long.
-   The newest file is the profile folder whose files were written last. SAMUS FILES opens on file 01 */
+   The newest file is the profile folder whose files were written last (a Randovania seed's own folder when one runs,
+   as svc_fs.c keeps them). SAMUS FILES always opens on file 01: the game does not keep the file played last */
 int g_opt_continue=0;
 static volatile u64 g_cont_read_ns; static volatile int g_cont_reads;
 void continue_note_save(const char* p){ if(g_opt_continue && strstr(p,"/profile")){ g_cont_read_ns=plat_ns(); g_cont_reads++; } }
 static int continue_newest_slot(void){
-  int best=-1; long long bt=0;
+  int best=-1; long long bt=0; char base[1300]; extern const char* rando_running(void); const char* seed=rando_running();
+  if(seed[0]) snprintf(base,sizeof base,"%ssave/randovania/%s/user",g_datadir,seed); else snprintf(base,sizeof base,"%ssave/user",g_datadir);
   for(int s=0;s<3;s++){ static const char* const F[]={"pkprfl.bmssv","common.bmssv","samus.bmssv"};
-    for(int i=0;i<3;i++){ char p[1300]; struct stat st; snprintf(p,sizeof p,"%ssave/user/profile%d/%s",g_datadir,s,F[i]);
+    for(int i=0;i<3;i++){ char p[1400]; struct stat st; snprintf(p,sizeof p,"%s/profile%d/%s",base,s,F[i]);
       if(!stat(p,&st) && (best<0 || (long long)st.st_mtime>bt)){ best=s; bt=(long long)st.st_mtime; } } }
   return best; }
 static u64 continue_filter(u64 b){
@@ -81,7 +83,8 @@ static u64 continue_filter(u64 b){
   u64 now=plat_ns();
   if(st<0){ st=OFF; if(!g_opt_continue) return b;
     slot=continue_newest_slot(); if(slot<0){ LOG("continue: no save file: the game starts as usual\n"); return b; }
-    st=BOOT; t=t_step=now; LOG("continue: to file %02d, the newest save\n",slot+1); }
+    st=BOOT; t=t_step=now; { extern const char* rando_running(void); const char* seed=rando_running();
+      LOG("continue: to file %02d, the newest save%s%s\n",slot+1,seed[0]? " of Randovania seed " : "",seed); } }
   if(st==OFF || st==DONE) return b;
   if(b&0xFFFFull){ LOG("continue: stopped, the player pressed a button\n"); st=DONE; return b; }
   if(swr_scenario_seen()){ LOG("continue: playing, %.1f s after start\n",(double)(now-g_t0)/1e9); st=DONE; return b; }
