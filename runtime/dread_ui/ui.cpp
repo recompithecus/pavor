@@ -605,6 +605,8 @@ static std::vector<Opt> build_options() {
     // Assists (assists.c)
     C("hud_mode", "Assists", "Gameplay", "HUD", LIVE_YES, "normal", {{"normal", "Normal"}, {"hidden", "Hidden"}},
       "Hidden: no energy, ammo or minimap on screen. Dialogue, item messages, the map and the menus stay.");
+    C("damage_taken", "Assists", "Cheats", "Damage taken", LIVE_YES, "100", {{"50", "Half"}, {"100", "Normal"}, {"200", "Double"}, {"400", "Quadruple"}},
+      "How much energy Samus loses when she is hit.");
     // Audio
     I("volume", "Audio", "Audio", "Master volume", LIVE_YES, "100", 0, 200, 5, "");
     B("audio_surround_downmix", "Performance", "Audio", "Mix all six surround channels into stereo", LIVE_YES, "0", "");
