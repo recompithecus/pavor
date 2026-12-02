@@ -489,6 +489,7 @@ static int fs_disp(SvcObj* o, IpcCtx* c){
       { /* diagnostic, opt-in: SWR_TRACE_FS=path logs plat_ns and each file opened through IFileSystem */
         static int checked; static FILE* tr; if(!checked){ const char* e=getenv("SWR_TRACE_FS"); checked=1; if(e && e[0]){ tr=fopen(e,"w"); if(tr) fprintf(tr,"ns,mode,path\n"); } }
         if(tr){ fprintf(tr,"%llu,%u,%s\n",(unsigned long long)plat_ns(),mode,p); fflush(tr); } }
+      { extern void continue_note_save(const char*); continue_note_save(p); }   /* main.c: --continue waits for these reads */
       SvcObj* f=svcobj_new("IFile",file_disp,sizeof(FileData)); FileData* fd=f->data; fd->f=t; fd->mode=mode; strcpy(fd->path,hp); f->destroy=file_destroy;
       out_obj(c,f); return 0; }
     case 9: { read_path(c,0,p,sizeof p); host_path(fs,p,hp,sizeof hp);
