@@ -122,6 +122,7 @@ int g_opt_hdr=0, g_opt_hdr_paper=200, g_opt_hdr_peak=0;   /* HDR output (native 
 int g_opt_aniso=0;         /* anisotropy: 0 = the game's, else at least that much (gpu_gl.c samplers, native Vulkan) */
 int g_opt_tex_threads=0;   /* texture_threads, read by gpu_gl.c pf_run: 0 auto, 1 off */
 int g_opt_ff=0, g_opt_ff_speed=3;   /* fast_forward (Tab / L3+R3 toggles a faster game clock), fast_forward_speed */
+int g_opt_ff_hold=0, g_opt_game_speed=100;   /* fast_forward_hold (turbo only while held), game_speed (slow motion, percent) */
 int g_opt_volume=100;      /* [Audio] volume: master output level in percent (audio.c), live */
 float g_opt_resf=1.0f; int g_opt_shadows=1; int g_opt_shadow_res=1; int g_opt_bloom_hq=0; int g_opt_game_fxaa=0; int g_opt_cmp_low=1; int g_opt_resdyn=0; int g_opt_prof=0; float g_opt_resmin=0.6f;
 static char g_hints_path[1200];
@@ -165,26 +166,33 @@ static u64 guest_ns_raw(u64 r){ return g_vt_av+(u64)((double)(r-g_vt_ar)*g_vt_s)
 
 /* Fast forward: while active the guest clock runs g_ff_s times faster than real time (elevator and other
    rides are fixed-length animations driven by the game's measured delta time). Kept as an accumulated
-   offset so the clock never steps back when it is switched on or off. Unused until switched on. */
-static volatile int g_ff_used; static double g_ff_s=1.0; static u64 g_ff_r0, g_ff_off; static PMutex g_ff_m;
-static u64 ff_off(u64 r){ return g_ff_s>1.0? g_ff_off+(u64)((double)(r-g_ff_r0)*(g_ff_s-1.0)) : g_ff_off; }
+   offset so the clock never steps back when it is switched on or off. Unused until switched on.
+   Slow motion (game_speed below 100) is the same clock at g_ff_s below 1: the offset then goes negative, and the clock
+   still only moves forward. The audio renderer's 5 ms event runs on real time (svc_core.c audio_clock), so the sound
+   keeps its pitch at every speed. */
+static volatile int g_ff_used; static double g_ff_s=1.0; static u64 g_ff_r0; static i64 g_ff_off; static PMutex g_ff_m;
+static i64 ff_off(u64 r){ return g_ff_s!=1.0? g_ff_off+(i64)((double)(r-g_ff_r0)*(g_ff_s-1.0)) : g_ff_off; }
 static void ff_set(double s){ static int mi; if(!mi){ pm_init(&g_ff_m); mi=1; } u64 r=plat_ns()-g_t0;
   pm_lock(&g_ff_m); g_ff_off=ff_off(r); g_ff_r0=r; g_ff_s=s; g_ff_used=1; pm_unlock(&g_ff_m); }
 volatile int g_ff_presses;   /* Tab presses (backend) */
+volatile int g_ff_key_held;   /* Tab is down (backend): fast_forward_hold */
 static void ff_poll(void){ static double cur=1.0; static int on, seen, pad_prev; double want=1.0;
-  extern int g_opt_ff, g_opt_ff_speed;
-  if(g_opt_ff){   /* Tab, or both stick clicks (L3+R3) on a controller, toggles it */
-    int pad= (g_pad.buttons&0x30)==0x30; if(pad && !pad_prev) on=!on; pad_prev=pad;
-    if(g_ff_presses!=seen){ seen=g_ff_presses; on=!on; } }
+  extern int g_opt_ff, g_opt_ff_speed, g_opt_ff_hold, g_opt_game_speed;
+  if(g_opt_ff){   /* Tab, or both stick clicks (L3+R3) on a controller, toggles it; with fast_forward_hold only while held */
+    int pad= (g_pad.buttons&0x30)==0x30;
+    if(g_opt_ff_hold){ on= pad || g_ff_key_held; seen=g_ff_presses; }
+    else { if(pad && !pad_prev) on=!on; if(g_ff_presses!=seen){ seen=g_ff_presses; on=!on; } }
+    pad_prev=pad; }
   else on=0;
   if(on) want= g_opt_ff_speed>=2? (double)g_opt_ff_speed : 3.0;
+  else if(g_opt_game_speed>=50 && g_opt_game_speed<100) want=g_opt_game_speed/100.0;   /* slow motion */
   const char* e=getenv("SWR_FF"); if(e && *e && atof(e)>1.0) want=atof(e);   /* test hook (SWR_TEST_SETENV) */
-  if(want!=cur){ cur=want; ff_set(want); LOG("fast forward: game clock x%.1f\n",want);
+  if(want!=cur){ cur=want; ff_set(want); LOG("%s: game clock x%.2f\n",want<1.0? "slow motion" : "fast forward",want);
     { extern void backend_ff_status(int,int); backend_ff_status(want>1.0,(int)want); } } }
 
 u64 guest_ns(void){
   u64 r=plat_ns()-g_t0, v;
-  if(!g_vt_mi){ v=r; if(g_ff_used){ pm_lock(&g_ff_m); v=r+ff_off(r); pm_unlock(&g_ff_m); } } else { pm_lock(&g_vt_m); v=guest_ns_raw(r); pm_unlock(&g_vt_m); }
+  if(!g_vt_mi){ v=r; if(g_ff_used){ pm_lock(&g_ff_m); v=r+(u64)ff_off(r); pm_unlock(&g_ff_m); } } else { pm_lock(&g_vt_m); v=guest_ns_raw(r); pm_unlock(&g_vt_m); }
   u64 m=__atomic_load_n(&g_vt_max,__ATOMIC_RELAXED);
   while(v>m){ if(__atomic_compare_exchange_n(&g_vt_max,&m,v,0,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) return v; }
   return m; }
@@ -404,9 +412,12 @@ static void ini_apply(const char* k, const char* v){
     else if(!strcmp(k,"texture_threads")){ g_opt_tex_threads=atoi(v); if(g_opt_tex_threads<0) g_opt_tex_threads=0; if(g_opt_tex_threads>16) g_opt_tex_threads=16; }
     else if(!strcmp(k,"fast_forward")) g_opt_ff=atoi(v);
     else if(!strcmp(k,"fast_forward_speed")){ g_opt_ff_speed=atoi(v); if(g_opt_ff_speed<2) g_opt_ff_speed=2; if(g_opt_ff_speed>8) g_opt_ff_speed=8; }
+    else if(!strcmp(k,"fast_forward_hold")) g_opt_ff_hold=atoi(v)!=0;
+    else if(!strcmp(k,"game_speed")){ g_opt_game_speed=atoi(v); if(g_opt_game_speed<50) g_opt_game_speed=50; if(g_opt_game_speed>100) g_opt_game_speed=100; }
     else if(!strcmp(k,"volume")){ g_opt_volume=atoi(v); if(g_opt_volume<0) g_opt_volume=0; if(g_opt_volume>200) g_opt_volume=200; }
     else if(!strcmp(k,"heap_max_mb")){ extern u64 g_heap_max; g_heap_max=(u64)atoi(v)<<20; }
     { extern void lsfg_ini(const char*, const char*); lsfg_ini(k,v); }
+    { extern void assists_ini(const char*, const char*); assists_ini(k,v); }   /* assists.c */
     backend_ini(k,v); }
 
 void ini_load(const char* path){
@@ -465,6 +476,8 @@ static const IniOpt INI_PERF[]={
   {"low_priority_shader_compiler","1","1 = compile shaders at low priority (less stutter on weak CPUs)"},
   {"fast_forward","0","1 = Tab (or both stick clicks, L3+R3) toggles fast forward: the game clock runs faster, e.g. to\n;   shorten elevator and train rides (their animations follow the clock). Turn it off again before playing"},
   {"fast_forward_speed","3","Fast forward speed, 2-8 times"},
+  {"fast_forward_hold","0","1 = fast forward runs only while Tab (or L3+R3) is held; 0 = each press switches it on or off"},
+  {"game_speed","100","Slow motion: the game runs at this percent of its speed (50-100; 100 = normal). The sound keeps its pitch"},
   {"fast_loading","0","1 = shorten the game's fixed 60 ms pauses during loads and reloads to 1 ms (faster loading;\n;   0 = keep the console's original timing)"},
   {"sleep_waits","1","1 = threads waiting on the OpenGL thread sleep instead of spinning (frees CPU on 2-4 core\n;   PCs and laptops); 0 = spin like older versions"},
   {"texture_threads","0","Threads that unpack texture loads: 0 = automatic (all cores), 1 = one thread like older versions"},
@@ -504,6 +517,10 @@ static const IniOpt INI_INPUT[]={
 static const IniOpt INI_AUDIO[]={
   {"volume","100","Master volume in percent (0-200, applies live)"},
   {NULL,NULL,NULL}};
+static const IniOpt INI_ASSIST[]={   /* assists.c */
+  {"hud_mode","normal","normal = the game's HUD; hidden = no HUD (energy, missiles, minimap). Dialogue, item messages,\n;   the map and the menus stay. Applies live"},
+  {"damage_taken","100","Damage Samus takes, in percent: 50 (half), 100 (as the game), 200 (double) or 400 (quadruple). Applies live"},
+  {NULL,NULL,NULL}};
 /* front end (dread_ui/fe.cpp) and in-game menu (dread_ui/ov.cpp); the runtime itself only stores them */
 static const IniOpt INI_LAUNCHER[]={
   {"wait_for_shaders","1","1 = wait for new shaders before drawing (no missing objects, a short stutter the first time);\n;   0 = compile them in the background (no stutter, objects can pop in). Applies on the next start"},
@@ -528,9 +545,9 @@ static const IniOpt INI_DBG[]={
   {"profile","0","1 = write profile.txt every 10 seconds (CPU profiler)"},
   {NULL,NULL,NULL}};
 #ifndef SWR_RELEASE
-static const IniSec INI_SECS[]={{"Display",INI_DISPLAY},{"Graphics",INI_GRAPHICS},{"Performance",INI_PERF},{"Frame generation",INI_FG},{"Input",INI_INPUT},{"Audio",INI_AUDIO},{"Launcher",INI_LAUNCHER},{"Recording",INI_REC},{"Debug",INI_DBG},{NULL,NULL}};
+static const IniSec INI_SECS[]={{"Display",INI_DISPLAY},{"Graphics",INI_GRAPHICS},{"Performance",INI_PERF},{"Frame generation",INI_FG},{"Input",INI_INPUT},{"Audio",INI_AUDIO},{"Assists",INI_ASSIST},{"Launcher",INI_LAUNCHER},{"Recording",INI_REC},{"Debug",INI_DBG},{NULL,NULL}};
 #else
-static const IniSec INI_SECS[]={{"Display",INI_DISPLAY},{"Graphics",INI_GRAPHICS},{"Performance",INI_PERF},{"Input",INI_INPUT},{"Audio",INI_AUDIO},{"Launcher",INI_LAUNCHER},{"Recording",INI_REC},{"Debug",INI_DBG},{NULL,NULL}};
+static const IniSec INI_SECS[]={{"Display",INI_DISPLAY},{"Graphics",INI_GRAPHICS},{"Performance",INI_PERF},{"Input",INI_INPUT},{"Audio",INI_AUDIO},{"Assists",INI_ASSIST},{"Launcher",INI_LAUNCHER},{"Recording",INI_REC},{"Debug",INI_DBG},{NULL,NULL}};
 #endif
 static char g_ini_path[1400]; static u64 g_ini_mtime;
 
@@ -929,7 +946,7 @@ static void menu_trace(void){
         FILE* fp=fopen(path,"wb"); if(fp){ fwrite((const void*)GP(o),1,65536,fp); fclose(fp); } } }
     p= *e==','? e+1 : e; } }
 
-static void frametimer_poll(void){ extern void cheats_tick(void), amiibo_tick(void); frametimer_trace(); menu_trace(); cheats_tick(); amiibo_tick(); }
+static void frametimer_poll(void){ extern void cheats_tick(void), amiibo_tick(void), assists_tick(void); frametimer_trace(); menu_trace(); cheats_tick(); amiibo_tick(); assists_tick(); }
 
 /* menu_buttons=swap (#13): A and B exchanged while the game shows a menu, so confirm is on the bottom button and
    back on the right one there, while jump stays where it is. In a menu = no scenario loaded yet (title, file select:
