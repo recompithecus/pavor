@@ -1,11 +1,14 @@
 # Copyright 2026 SwitchRecomp contributors. Apache-2.0; see LICENSE.txt.
-"""Button prompt sites (docs/button-prompts.md).
+"""Live button icons (runtime/prompts.c, live_button_icons=1).
 
+Without game files: compiles the production resolution and BC3 functions and checks the controller family and the
+block encoder, and checks that docs/button-prompts.md and the
+glyph table in prompts.c agree.
 With --romfs (your own 2.1.0 RomFS): fails when the game's files have a button site docs/button-prompts.md does
 not list: a button character in any text or glyph table, a GUI script that names a button texture or a text sprite,
 a button texture, or a video folder.
 
-Run: python work-profiler/test_button_prompts.py --romfs path/to/romfs
+Run: python work-profiler/test_button_prompts.py --cc gcc [--romfs path/to/romfs]
 """
 from pathlib import Path
 import argparse
@@ -22,11 +25,70 @@ ap = argparse.ArgumentParser(description=__doc__)
 ap.add_argument('--cc', default=os.environ.get('CC', 'gcc'))
 ap.add_argument('--romfs', default='')
 a = ap.parse_args()
+src = (ROOT / 'runtime/prompts.c').read_text()
 doc = (ROOT / 'docs/button-prompts.md').read_text()
 fail = []
 
 
+def cut(start, end):
+    i = src.index(start)
+    return src[i:src.index(end, i)]
+
+
+# ---------------------------------------------------------------- the table and the code agree
 rows = {int(m.group(1), 16): m.group(2).strip() for m in re.finditer(r'^\| U\+([0-9A-F]{4}) \|[^|]*\|([^|]*)\|$', doc, re.M)}
+code = {int(m.group(1), 16) for m in re.finditer(r'\{0x(18[0-9A-F]{2}),\d+,K_\w+\}', src)}
+redrawn = {c for c, how in rows.items() if how.startswith('redrawn')}
+for c in sorted(code - redrawn):
+    fail.append('prompts.c redraws U+%04X, docs/button-prompts.md does not say so' % c)
+for c in sorted(redrawn - code):
+    fail.append('docs/button-prompts.md says U+%04X is redrawn, prompts.c does not list it' % c)
+
+# ---------------------------------------------------------------- the production functions
+harness = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;
+enum { K_FACE, K_TAB, K_PM_CIRCLE, K_PM_BAR, K_STICK, K_DPAD, K_ARROW };
+''' + cut('/* ------------------------------------------------------------------ resolution', '/* ------------------------------------------------------------------ the font') \
+    + cut('static void bc3_decode(', '/* ------------------------------------------------------------------ images') + r'''
+int main(void){
+  int last=FAM_NINTENDO;
+  /* family: SDL's types through backend_pad_family's codes; before any pad, the game's own */
+  assert(prompts_family("auto",0,&last)==FAM_NINTENDO);
+  assert(prompts_family("auto",1,&last)==FAM_XBOX);
+  assert(prompts_family("auto",0,&last)==FAM_XBOX);      /* a pad unplugged: the last one's */
+  assert(prompts_family("auto",2,&last)==FAM_PS && prompts_family("auto",3,&last)==FAM_PS);
+  assert(prompts_family("auto",4,&last)==FAM_NINTENDO);
+  assert(prompts_family("xbox",4,&last)==FAM_XBOX && prompts_family("ps4",1,&last)==FAM_PS && prompts_family("ps5",0,&last)==FAM_PS);
+  assert(prompts_family("switch",1,&last)==FAM_NINTENDO);
+  /* BC3: a block of the encoder decodes close to its input, and transparent stays transparent */
+  unsigned seed=7; int worst=0;
+  for(int n=0;n<2000;n++){ u8 px[16][4], out[16], back[16][4];
+    for(int i=0;i<16;i++){ seed=seed*1103515245u+12345u; int on=(seed>>8)&1; int g=(seed>>12)&255;
+      px[i][0]=(u8)g; px[i][1]=(u8)g; px[i][2]=(u8)g; px[i][3]= on? 255 : 0; }
+    prompts_bc3_encode((const u8(*)[4])px,out); bc3_decode(out,back);
+    for(int i=0;i<16;i++){ assert(back[i][3]==px[i][3]); if(px[i][3]){ int e=abs(back[i][0]-px[i][0]); if(e>worst) worst=e; } } }
+  assert(worst<=128);   /* two endpoints for 16 grey levels: the encoder keeps the block's range */
+  { u8 px[16][4], out[16], back[16][4]; for(int i=0;i<16;i++){ px[i][0]=230; px[i][1]=70; px[i][2]=70; px[i][3]=(u8)(i*17); }
+    prompts_bc3_encode((const u8(*)[4])px,out); bc3_decode(out,back);
+    for(int i=0;i<16;i++){ assert(abs(back[i][3]-px[i][3])<=19); assert(abs(back[i][0]-230)<=8 && abs(back[i][1]-70)<=8); } }
+  puts("prompts: family and BC3 ok"); return 0; }
+'''
+with tempfile.TemporaryDirectory() as d:
+    c = os.path.join(d, 't.c'); exe = os.path.join(d, 't')
+    open(c, 'w').write(harness)
+    r = subprocess.run([a.cc, '-O1', '-w', c, '-o', exe], capture_output=True, text=True)
+    if r.returncode:
+        fail.append('compile failed:\n' + r.stderr[-3000:])
+    else:
+        r = subprocess.run([exe], capture_output=True, text=True)
+        print(r.stdout.strip())
+        if r.returncode:
+            fail.append('family / BC3 checks failed:\n' + r.stderr[-2000:])
 
 # ---------------------------------------------------------------- the game's files
 if a.romfs:
