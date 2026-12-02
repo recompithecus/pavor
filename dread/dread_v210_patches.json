@@ -742,7 +742,7 @@
   },
   "code_154.c": {
    "pristine": "64bcbf7ee0b0fcc6b042888bad3ec0c4bbd32c8690832de1b41171cd8d2fbe8d",
-   "result": "c4d65e61f513d146a61618eba4d8e971976231b020c5c028b0db3b25c8fdd35b",
+   "result": "a5d216ed1c74c869306739acb38833b5314307ac488b045270d9b664def4bc02",
    "hunks": [
     [
      28255,
@@ -757,11 +757,19 @@
      ]
     ],
     [
+     28273,
+     28273,
+     [
+      " { int m_=swr_hud_mode; if(UNLIKELY(swr_hud_prev==1 && m_!=1)){ swr_hud_prev=m_;   /* SWR hud_mode: back to Normal */",
+      "     c->x[0]=c->x[19]; c->x[1]=1; c->x[2]=0; c->x[3]=1; c->x[30]=152987020; F_91E6E50(c,152989264); if(UNLIKELY(c->pc!=152987020)) return;",
+      "     WR8((c->x[19]+562),1); } else swr_hud_prev=m_; }"
+     ]
+    ],
+    [
      28336,
      28337,
      [
-      " { int m_=swr_hud_mode, back_= swr_hud_prev==1 && m_!=1; swr_hud_prev=m_;   /* SWR hud_mode: Hidden reads as the forced-hidden state; */",
-      "   c->x[8]=(u64)(UNLIKELY(m_==1)? 2u : UNLIKELY(back_)? 1u : RD32((c->x[19]+1184))); }   /* back to Normal reads as shown once */"
+      " c->x[8]=(u64)(UNLIKELY(swr_hud_mode==1)? 2u : RD32((c->x[19]+1184)));   /* SWR hud_mode: Hidden reads as the forced-hidden state */"
      ]
     ],
     [
