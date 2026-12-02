@@ -57,9 +57,59 @@ int cutscene_skippable_now(void){
   return GP(pl)[116] && gr32(pl+1200)==2;
 }
 static void env_switch(const char* name, int on);
+static u64 g_t0;
+/* Start in the newest save ([Launcher] continue=1, --continue): the runtime presses what a player presses, A through the
+   title film and the title, the newest file on SAMUS FILES, then A on it and A on its CONTINUE. Each step waits for the
+   game's own sign that its screen is there: the game reads every file's summary (profileN/pkprfl.bmssv) when SAMUS FILES
+   opens and again when a file's menu opens (svc_fs.c continue_note_save). No direction is pressed once a file's menu
+   can be open, so NEW GAME is never reached; an empty slot's menu reads nothing, so it gets no second A. It stops for good
+   on any button the player presses, when a save is loaded (swr_scenario_seen), or when a step waits too long.
+   The newest file is the profile folder whose files were written last. SAMUS FILES opens on file 01 */
+int g_opt_continue=0;
+static volatile u64 g_cont_read_ns; static volatile int g_cont_reads;
+void continue_note_save(const char* p){ if(g_opt_continue && strstr(p,"/profile")){ g_cont_read_ns=plat_ns(); g_cont_reads++; } }
+static int continue_newest_slot(void){
+  int best=-1; long long bt=0;
+  for(int s=0;s<3;s++){ static const char* const F[]={"pkprfl.bmssv","common.bmssv","samus.bmssv"};
+    for(int i=0;i<3;i++){ char p[1300]; struct stat st; snprintf(p,sizeof p,"%ssave/user/profile%d/%s",g_datadir,s,F[i]);
+      if(!stat(p,&st) && (best<0 || (long long)st.st_mtime>bt)){ best=s; bt=(long long)st.st_mtime; } } }
+  return best; }
+static u64 continue_filter(u64 b){
+  enum { OFF, BOOT, TITLE, LIST, FILE_MENU, LOADING, DONE };
+  static int st=-1, slot, downs, reads0; static u64 t, t_step, pulse, pulse_bit; extern int swr_scenario_seen(void);
+  u64 now=plat_ns();
+  if(st<0){ st=OFF; if(!g_opt_continue) return b;
+    slot=continue_newest_slot(); if(slot<0){ LOG("continue: no save file: the game starts as usual\n"); return b; }
+    st=BOOT; t=t_step=now; LOG("continue: to file %02d, the newest save\n",slot+1); }
+  if(st==OFF || st==DONE) return b;
+  if(b&0xFFFFull){ LOG("continue: stopped, the player pressed a button\n"); st=DONE; return b; }
+  if(swr_scenario_seen()){ LOG("continue: playing, %.1f s after start\n",(double)(now-g_t0)/1e9); st=DONE; return b; }
+  if(pulse && now-pulse<120000000ull) return b|pulse_bit;   /* a press: 120 ms down */
+  pulse=0;
+  u64 quiet= g_cont_read_ns? now-g_cont_read_ns : now-t;   /* time since the game last read a file summary */
+  #define CONT_PRESS(bit) do{ pulse=now; pulse_bit=(bit); t_step=now; }while(0)
+  switch(st){
+  case BOOT:   /* the game reads the summaries once at boot: then the title film starts */
+    if((g_cont_reads && quiet>300000000ull) || now-t>60000000000ull){ st=TITLE; reads0=g_cont_reads; t_step=now-1200000000ull; } break;
+  case TITLE:  /* A (skips the film, then leaves the title) until SAMUS FILES reads the summaries */
+    if(g_cont_reads!=reads0){ st=LIST; downs=slot; break; }
+    if(now-t_step>1200000000ull) CONT_PRESS(1ull);   /* 1.2 s apart: SAMUS FILES reads within ~0.9 s of the A that opens it */
+    if(now-t>90000000000ull){ LOG("continue: no SAMUS FILES after 90 s: stopped\n"); st=DONE; } break;
+  case LIST:   /* the list is built when the reads stop: down to the newest file, then A */
+    if(quiet<700000000ull || now-t_step<300000000ull) break;
+    if(downs>0){ downs--; CONT_PRESS(1ull<<15); break; }   /* D-pad down */
+    reads0=g_cont_reads; st=FILE_MENU; CONT_PRESS(1ull); break;
+  case FILE_MENU:   /* a saved file's menu reads the summaries and opens on CONTINUE: A once more */
+    if(g_cont_reads!=reads0 && quiet>700000000ull){ st=LOADING; CONT_PRESS(1ull); LOG("continue: CONTINUE on file %02d\n",slot+1); break; }
+    if(now-t_step>5000000000ull){ LOG("continue: file %02d did not open its menu: stopped\n",slot+1); st=DONE; } break;
+  case LOADING:
+    if(now-t_step>60000000000ull){ LOG("continue: no save loaded 60 s after CONTINUE: stopped\n"); st=DONE; } break; }
+  #undef CONT_PRESS
+  return pulse? b|pulse_bit : b; }
 u64 skip_hold_filter(u64 b){   /* Switch button bits: 10 = +, 11 = - */
   static u64 held_since, seq, tap; static int done, intro_req;
   const u64 PLUS=1ull<<10, MINUS=1ull<<11, HOLD=700000000ull;
+  b=continue_filter(b);
   u64 now=plat_ns(); int can=cutscene_skippable_now(); g_skip_prompt=can;
   { static int pc=-1, pm; int m=(b&MINUS)!=0; if(can!=pc || m!=pm){ if(g_opt_skip_cut) LOG("cutscene: skippable %d, - %s\n",can,m? "down" : "up"); pc=can; pm=m; } }
   if(intro_req && can!=2){ intro_req=0; env_switch("SWR_SKIP_INTRO",0); }   /* the pages closed: request done */
@@ -150,7 +200,6 @@ static void rt_undef(CPU* c, u64 pc, u32 w){
   save_hints(); fatal("Unsupported instruction %08x at %llx",w,(unsigned long long)pc); }
 
 static void rt_brk(CPU* c, u64 pc, u32 imm){ WARN("\nBRK #%u at %llx\n",imm,(unsigned long long)pc); c->pc=pc; kernel_dump_regs(c); save_hints(); fatal("The game executed BRK at %llx",(unsigned long long)pc); }
-static u64 g_t0;
 
 u64 g_t0_ns(void){ return g_t0; }
 /* guest clock. Normally == real time. In smooth recording mode (F7) it runs slower than real time so that
@@ -414,6 +463,7 @@ static void ini_apply(const char* k, const char* v){
     else if(!strcmp(k,"dlss")){ extern int snxvk_dlss_mode; snxvk_dlss_mode=atoi(v); }   /* native Vulkan: snxvk dlss.c; OpenGL: dlss_gl.c + gpu_gl.c dlg_* */
     else if(!strcmp(k,"texture_threads")){ g_opt_tex_threads=atoi(v); if(g_opt_tex_threads<0) g_opt_tex_threads=0; if(g_opt_tex_threads>16) g_opt_tex_threads=16; }
     else if(!strcmp(k,"fast_forward")) g_opt_ff=atoi(v);
+    else if(!strcmp(k,"continue")) g_opt_continue=atoi(v)!=0;   /* continue_filter */
     else if(!strcmp(k,"fast_forward_speed")){ g_opt_ff_speed=atoi(v); if(g_opt_ff_speed<2) g_opt_ff_speed=2; if(g_opt_ff_speed>8) g_opt_ff_speed=8; }
     else if(!strcmp(k,"volume")){ g_opt_volume=atoi(v); if(g_opt_volume<0) g_opt_volume=0; if(g_opt_volume>200) g_opt_volume=200; }
     else if(!strcmp(k,"heap_max_mb")){ extern u64 g_heap_max; g_heap_max=(u64)atoi(v)<<20; }
@@ -527,6 +577,7 @@ static const IniOpt INI_LAUNCHER[]={
   {"loading_60fps","1","1 = draw elevator, train and loading screens at 60 FPS (the game draws them at 30)"},
   {"cutscenes_60fps","1","1 = cutscenes at the frame-rate limit (port of theboy181's 60fps patch for Dread v2.1.0);\n;   0 = the game's own 30 FPS"},
   {"skip_launcher","0","1 = start the game directly, without the Play screen"},
+  {"continue","0","1 = start in the newest save: the title and SAMUS FILES go by without a button (--continue for one start).\n;   A button you press while it runs stops it"},
   {"menu_shortcut","home","Controller button that opens the in-game menu (F1 on the keyboard always works):\n;   home = Home / Guide / PS button, minus_plus = - and + together, l3_r3 = both stick clicks held 1 second"},
   {"launcher_nav","1","1 = navigate the Play screen and menus with a controller"},
   {"launcher_prompts","auto","Button prompts: auto, xbox, playstation, nintendo, positions"},
@@ -569,6 +620,7 @@ static void cli_help(void){
   printf("Usage: %s [--play | --launcher] [--key=value ...]\n\n"
          "  --play          start the game without the Play screen\n"
          "  --launcher      show the Play screen even with skip_launcher=1\n"
+         "  --continue      start in the newest save (as --continue=1)\n"
          "  -v              log everything (as log=2)\n"
          "  --help          this list\n\n"
          "Settings for this launch only: --key=value with any key below. The .ini keeps its own values; a setting you\n"
@@ -584,6 +636,7 @@ static void cli_help(void){
 static int cli_parse(int argc, char** argv){
   for(int i=1;i<argc;i++){
     if(!strcmp(argv[i],"--help") || !strcmp(argv[i],"-h")){ cli_help(); return -1; }
+    if(!strcmp(argv[i],"--continue")){ static char one[]="--continue=1"; argv[i]=one; }   /* the setting continue=1 for this start */
     if(strncmp(argv[i],"--",2) || !strchr(argv[i],'=')) continue;
     char k[64]; const char* opt=argv[i]+2; const char* e=strchr(opt,'='); size_t n=(size_t)(e-opt); if(n>=sizeof k) n=sizeof k-1;
     memcpy(k,opt,n); k[n]=0; const char* v=e+1; const char* kn=ini_norm(k);
