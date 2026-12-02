@@ -605,6 +605,9 @@ static std::vector<Opt> build_options() {
       {{"100", "100% (normal)"}, {"90", "90%"}, {"80", "80%"}, {"70", "70%"}, {"60", "60%"}, {"50", "50%"}},
       "The whole game runs slower, for hard fights and jumps. The sound keeps its pitch.");
     // Assists (assists.c)
+    C("hud_mode", "Assists", "Gameplay", "HUD size", LIVE_YES, "normal", {{"normal", "Normal"}, {"double", "Double"}},
+      "Double: energy, missiles and Aeion at twice the size, in their corner, where the window is wide enough "
+      "(Aspect ratio: Window, about 2.1:1 or wider); elsewhere the HUD stays Normal. The minimap keeps its size.");
     C("damage_taken", "Assists", "Cheats", "Damage taken", LIVE_YES, "100", {{"50", "Half"}, {"100", "Normal"}, {"200", "Double"}, {"400", "Quadruple"}},
       "How much energy Samus loses when she is hit.");
     // Audio
