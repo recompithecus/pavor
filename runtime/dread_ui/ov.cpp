@@ -158,8 +158,8 @@ void tab_content(int t) {
         opt_row("skip_cutscenes");
 #endif
        
-            section("LOADING"); opt_row("fast_loading"); opt_row("fast_forward"); if (val("fast_forward") == "1") opt_row("fast_forward_speed");
-            section("ASSISTS"); opt_row("hud_mode");
+            section("LOADING"); opt_row("fast_loading"); opt_row("fast_forward"); if (val("fast_forward") == "1") { opt_row("fast_forward_speed"); opt_row("fast_forward_hold"); }
+            section("ASSISTS"); opt_row("hud_mode"); opt_row("game_speed");
             section("STARTUP"); opt_row("skip_launcher");   // #83: on a Steam Deck there is no Shift to get back to the Play screen
             help_text(val("skip_launcher") == "1" ? "The next start goes straight to the game. Turn this off to see the Play screen (updates, rebuilds, all settings) again."
                                                   : "The next start opens the Play screen (updates, rebuilds, all settings)."); break;

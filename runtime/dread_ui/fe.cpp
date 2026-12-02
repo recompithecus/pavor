@@ -592,8 +592,8 @@ static void page_gameplay() {
     draw_opt("skip_cutscenes");
 #endif
    
-    section("LOADING AND RIDES"); draw_opt("fast_loading"); draw_opt("fast_forward"); if (getb("fast_forward")) draw_opt("fast_forward_speed");
-    section("ASSISTS"); draw_opt("hud_mode");
+    section("LOADING AND RIDES"); draw_opt("fast_loading"); draw_opt("fast_forward"); if (getb("fast_forward")) { draw_opt("fast_forward_speed"); draw_opt("fast_forward_hold"); }
+    section("ASSISTS"); draw_opt("hud_mode"); draw_opt("game_speed");
 }
 
 // ---------------------------------------------------------------- cheats (fe.h). The runtime's cheats.c parses the files, so the
