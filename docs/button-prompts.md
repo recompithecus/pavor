@@ -84,9 +84,9 @@ dialogs, menus, the map, tutorials, loading tips, the Samus menu and every langu
 
 | Site | Where | The game draws | Live button icons |
 |---|---|---|---|
-| gui/textures/texturetext_a.bctex | sprite `A_ALT` in gui/scripts/sprites_texturehudopaque.lc | an A button, 32x32 | not redrawn yet |
-| gui/textures/nxcontrols.bctex | Options > Controls (gui/scripts/controlsmenucomposition.bmscp, sprites_nxcontrols.bmsss) | a picture of the Switch controllers | not redrawn: its labels are text glyphs and follow; the picture stays a Switch controller |
-| `{Sprites:Y }` | GUI_MAPMENU_LABEL_ICON_LIST (map menu, "ICON LIST") | a Y sprite inside the text | not redrawn yet |
+| gui/textures/texturetext_a.bctex | sprite `A_ALT` in gui/scripts/sprites_texturehudopaque.lc | an A button, 32x32 | nothing to do: that sheet's own texture (gui/textures/texturehudopaque.bctex) is in neither the 2.1.0 RomFS nor a pack, and no composition or text names `A_ALT`. With the icons on, the runtime logs any button picture the game reads |
+| gui/textures/nxcontrols.bctex | Options > Controls (gui/scripts/controlsmenucomposition.bmscp, sprites_nxcontrols.bmsss) | a drawing of the Switch with lines to the button labels | kept: the labels are text glyphs and follow; another controller's drawing would be new art, with the lines moved to its buttons |
+| `{Sprites:Y }` | GUI_MAPMENU_LABEL_ICON_LIST (map menu, "ICON LIST") | a Y sprite inside the text | not redrawn, not seen yet: the map offers its icon list only once it has icons (Y is greyed out at the start of the game), and no sprite script in the RomFS is named `Sprites` |
 | `{Sprites:LOCKED }` | GUI_DIFSELECTOR_GAMEMODE_HARD_LOCKED (difficulty select) | a lock, not a button | nothing to do |
 | gui/textures/texturetext_*.bctex, other than texturetext_a | no GUI script names them | button pictures, unused | nothing to do |
 | system/video/**/*.webm | ability, story, loading, title and hologram videos | no button prompts (sampled every 2 s) | nothing to do |
