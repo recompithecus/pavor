@@ -518,7 +518,6 @@ static const IniOpt INI_AUDIO[]={
   {"volume","100","Master volume in percent (0-200, applies live)"},
   {NULL,NULL,NULL}};
 static const IniOpt INI_ASSIST[]={   /* assists.c */
-  {"hud_mode","normal","normal = the game's HUD; hidden = no HUD (energy, missiles, minimap). Dialogue, item messages,\n;   the map and the menus stay. Applies live"},
   {"damage_taken","100","Damage Samus takes, in percent: 50 (half), 100 (as the game), 200 (double) or 400 (quadruple). Applies live"},
   {NULL,NULL,NULL}};
 /* front end (dread_ui/fe.cpp) and in-game menu (dread_ui/ov.cpp); the runtime itself only stores them */

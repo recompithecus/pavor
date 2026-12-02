@@ -603,8 +603,6 @@ static std::vector<Opt> build_options() {
       {{"100", "100% (normal)"}, {"90", "90%"}, {"80", "80%"}, {"70", "70%"}, {"60", "60%"}, {"50", "50%"}},
       "The whole game runs slower, for hard fights and jumps. The sound keeps its pitch.");
     // Assists (assists.c)
-    C("hud_mode", "Assists", "Gameplay", "HUD", LIVE_YES, "normal", {{"normal", "Normal"}, {"hidden", "Hidden"}},
-      "Hidden: no energy, ammo or minimap on screen. Dialogue, item messages, the map and the menus stay.");
     C("damage_taken", "Assists", "Cheats", "Damage taken", LIVE_YES, "100", {{"50", "Half"}, {"100", "Normal"}, {"200", "Double"}, {"400", "Quadruple"}},
       "How much energy Samus loses when she is hit.");
     // Audio
