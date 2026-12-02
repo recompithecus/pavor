@@ -1,5 +1,5 @@
 """Compile our own Vulkan shaders (runtime/snxvk/src_new/nx/gpu/vk/shaders) with glslang 16.6.0 into the headers the
-renderer includes: hdr_out.{vert,frag} -> hdr_spv.h (HDR / FXAA present pass), dlss_mv.{vert,frag} -> dlss_mv_spv.h
+renderer includes: hdr_out.{vert,frag} -> hdr_spv.h (HDR / FXAA present pass), flash.comp -> flash_spv.h (its flash damping), dlss_mv.{vert,frag} -> dlss_mv_spv.h
 (DLSS motion vectors), shrink.frag -> shrink_spv.h (the frame shrunk to the window; its vertex shader is hdr_out's).
 glslang: GLSLANG=path, or on PATH, or third_party/glslang/bin.
 Usage: gen_spv_headers.py [--check]   (--check: compile and compare with the headers, write nothing)"""
@@ -20,8 +20,8 @@ HEADERS = [('hdr_spv.h', 'hdr_out', 'g_hdr_out',
            ('taa_spv.h', 'taa', 'g_taa',
             '/* generated from shaders/taa.frag by glslang 16.6.0 (glslang -V); see work-profiler/gen_spv_headers.py */')] + [
            ('%s_spv.h' % b, b, 'g_' + b, '/* generated from shaders/%s.%s by glslang 16.6.0 (glslang -V); see work-profiler/gen_spv_headers.py */' % (b, e))
-           for b, e in (('ao_pre', 'comp'), ('ao_main', 'comp'), ('ao_den', 'comp'), ('ao_apply', 'frag'), ('cam_mv', 'comp'))]
-STAGES = {'shrink': ('frag',), 'up': ('frag',), 'taa': ('frag',), 'ao_pre': ('comp',), 'ao_main': ('comp',), 'ao_den': ('comp',), 'ao_apply': ('frag',), 'cam_mv': ('comp',)}   # the others have a vertex and a fragment shader
+           for b, e in (('ao_pre', 'comp'), ('ao_main', 'comp'), ('ao_den', 'comp'), ('ao_apply', 'frag'), ('cam_mv', 'comp'), ('flash', 'comp'))]
+STAGES = {'shrink': ('frag',), 'up': ('frag',), 'taa': ('frag',), 'ao_pre': ('comp',), 'ao_main': ('comp',), 'ao_den': ('comp',), 'ao_apply': ('frag',), 'cam_mv': ('comp',), 'flash': ('comp',)}   # the others have a vertex and a fragment shader
 
 
 def words(src):
