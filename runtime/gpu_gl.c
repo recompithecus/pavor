@@ -3303,12 +3303,18 @@ int swr_sharp(void){ extern int g_opt_taa; static int as=-1; if(as<0){ const cha
    pic.x  colour filter: 0 off, 1 protanopia, 2 deuteranopia, 3 tritanopia. Daltonize, not simulate: the colour is
           simulated as that viewer sees it (Machado, Oliveira and Fernandes 2009, severity 1, linear light), and the
           difference the viewer loses is moved into channels the viewer still tells apart (Fidaner, Lin and Ozguven 2005:
-          red's loss into green and blue for protanopia and deuteranopia, blue's into red and green for tritanopia) */
-int g_opt_cfilter;
+          red's loss into green and blue for protanopia and deuteranopia, blue's into red and green for tritanopia)
+   pic.y  brightness: a power curve on the display-encoded value, so black stays black and white stays white; the
+          setting 50..150 (100 = as the game draws it) is the exponent 2^((100-b)/100) minus 1: 150 lifts the shadows
+          (exponent 0.71), 50 darkens them (1.41)
+   pic.z  contrast: around mid grey, the setting 50..150 / 100 minus 1 */
+int g_opt_cfilter, g_opt_bright=100, g_opt_contrast=100;
 #define PIC_GLSL \
   "vec3 pic_lin(vec3 c){ return mix(c/12.92,pow((c+0.055)/1.055,vec3(2.4)),step(vec3(0.04045),c)); }\n" \
   "vec3 pic_enc(vec3 c){ return mix(c*12.92,1.055*pow(c,vec3(1.0/2.4))-0.055,step(vec3(0.0031308),c)); }\n" \
   "vec3 picture(vec3 c, vec4 p){ c=clamp(c,0.0,1.0);\n" \
+  " if(p.y!=0.0) c=pow(c,vec3(p.y+1.0));\n" \
+  " if(p.z!=0.0) c=clamp((c-0.5)*(p.z+1.0)+0.5,0.0,1.0);\n" \
   " if(p.x>0.5){ vec3 l=pic_lin(c);\n" \
   "  mat3 m= p.x<1.5? mat3(0.152286,1.052583,-0.204868, 0.114503,0.786281,0.099216, -0.003882,-0.048116,1.051998)\n" \
   "        : p.x<2.5? mat3(0.367322,0.860646,-0.227968, 0.280085,0.672501,0.047413, -0.011820,0.042940,0.968881)\n" \
@@ -3319,8 +3325,10 @@ int g_opt_cfilter;
   " return c; }\n"
 /* the picture step's uniform; 0 = the step is skipped (all rows at their defaults) */
 int swr_pic(float v[4]){ int f= g_opt_cfilter>=1 && g_opt_cfilter<=3? g_opt_cfilter : 0;
-  v[0]=(float)f; v[1]=0.0f; v[2]=0.0f; v[3]=0.0f;
-  { static int was=-1; if(f!=was){ was=f; static const char* nm[4]={"off","protanopia","deuteranopia","tritanopia"}; LOG("picture: colour filter %s\n",nm[f]); } }
+  int b= g_opt_bright<50? 50 : g_opt_bright>150? 150 : g_opt_bright, k= g_opt_contrast<50? 50 : g_opt_contrast>150? 150 : g_opt_contrast;
+  v[0]=(float)f; v[1]= b==100? 0.0f : powf(2.0f,(float)(100-b)/100.0f)-1.0f; v[2]= k==100? 0.0f : (float)k/100.0f-1.0f; v[3]=0.0f;
+  { static int was=-1, wb=-1, wk=-1; if(f!=was || b!=wb || k!=wk){ was=f; wb=b; wk=k; static const char* nm[4]={"off","protanopia","deuteranopia","tritanopia"};
+      LOG("picture: colour filter %s, brightness %d, contrast %d\n",nm[f],b,k); } }
   return v[0]!=0.0f || v[1]!=0.0f || v[2]!=0.0f || v[3]!=0.0f; }
 static const char* DOWN_FS="#version 430 core\nin vec2 uv; out vec4 o; layout(binding=0) uniform sampler2D t; uniform vec4 px;\n"
   "uniform vec4 pic;\n"
