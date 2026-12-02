@@ -544,7 +544,7 @@
   },
   "code_096.c": {
    "pristine": "320ec4bce55f02b1c53f67893f2e1820e6819a781b3dbb024757a2c2f65ad5a6",
-   "result": "c6f2c2deca94ac2c12f143bb12eed117f5d8e9108c5ec314b14b0b8240793d18",
+   "result": "2a5348e9b1dad70b683871e73be6abed6ae4ccea97069c03a881f79258c9ba48",
    "hunks": [
     [
      1,
@@ -558,7 +558,8 @@
       "   anchor A by A + (x - A) k and its size by k (16:9 over the base aspect, or the inverse for taller windows). Its",
       "   children follow: their offset from it and their size take the same k. The factor of each world struct is kept in a",
       "   table here, not in game memory. Scale is left alone: labels draw their glyphs from it and already keep their shape.",
-      "   A piece that spans the axis itself (backdrop, fade, band) keeps covering it */",
+      "   A piece that spans the axis itself (backdrop, fade, band) keeps covering it.",
+      "   SWR HUD size (H): code_154.c reads the shape factor here (swr_gs_shape) */",
       "SWR_EXPORT volatile int swr_gui_shape;",
       "typedef struct { f32 f, off, A; u32 has, t, ex; } SwrGs;",
       "static u64 swr_gs_key[65536]; static SwrGs swr_gs_v[65536]; static u32 swr_gs_now;",
@@ -603,7 +604,9 @@
       "  }",
       "/* for code_154.c: the minimap draws its view from its GUI object's properties, not from the world transform mapped",
       "   here, so that object (and the piece it belongs to) keeps the game's own layout: stretched, but under its frame */",
-      "void swr_gs_exempt(u64 world){ swr_gs_now++; SwrGs* g=swr_gs_slot(world,1); if(g) g->ex=1; }"
+      "void swr_gs_exempt(u64 world){ swr_gs_now++; SwrGs* g=swr_gs_slot(world,1); if(g) g->ex=1; }",
+      "/* for code_154.c (H): the GUI shape factor on each axis (1 where the shape patch is off) */",
+      "void swr_gs_shape(CPU* RESTRICT c, float* kx, float* ky){ float k=1.0f; int ax=swr_gs_axis(c,&k); *kx= ax==0? k : 1.0f; *ky= ax==1? k : 1.0f; }"
      ]
     ],
     [
@@ -802,19 +805,119 @@
   },
   "code_154.c": {
    "pristine": "64bcbf7ee0b0fcc6b042888bad3ec0c4bbd32c8690832de1b41171cd8d2fbe8d",
-   "result": "79d4088610aab6029cb70968cafce7f3fca797c4ffa70aa6949e640de9c13d78",
+   "result": "252444783381e3cc863dcc9094686a0f0ad40ae2c04f0ab31239e2b0993c24dc",
    "hunks": [
     [
      1,
      1,
      [
+      "#include <stdio.h>",
+      "#include <stdlib.h>",
+      "#include <string.h>",
+      "#include <math.h>",
       "/* SWR GUI shape (A5): F_91E6404 sizes and places the minimap's own view from its GUI object's properties (object",
       "   +0x78), not from the world transform (object +0x38) that the code_096.c patch maps; the view's position is set",
       "   again later (not found). So that object is left out of the patch: the minimap keeps the game's own, stretched,",
-      "   layout and stays under its frame */",
-      "void swr_gs_exempt(u64 world); extern volatile int swr_gui_shape;",
+      "   layout and stays under its frame.",
+      "   SWR HUD size (H, hud_mode=double): the runtime's layout plan (runtime/hud_plan.h) fills swr_hud_grow: the size G",
+      "   and the move of the left-corner and right-corner groups. The HUD's per-frame update (F_91E6558) sets the",
+      "   properties of each piece placed directly on the HUD's root in a corner (energy, missiles and Aeion:",
+      "   HUDComposition) as the game's own setters do (SetScale F_91D4DB8, SetX F_91D165C): scale G, position moved by its",
+      "   group's move. Then it refreshes the piece as the game's SetParent does (F_91D3F74: every transform flag, compose",
+      "   now, vtable +80 for the children); the scale flag (0x10) makes the game apply the piece's scale to its children's",
+      "   offsets (F_91FB1BC), so the game draws the whole group G times larger itself. Back to Normal puts the game's own",
+      "   values back. It waits half a second after the HUD is made, and refreshes once more half a second after a change.",
+      "   The minimap stays at Normal size: the game places and scales it every frame from its view (F_91E6558:",
+      "   F_91D4DB8 from the view size over 0x9CBB378, F_91D1940/F_91D1D20 from the view position). A view built at G",
+      "   (F_91E6404) draws the view at G at the right place, but the frame then lands about one Normal minimap size up and",
+      "   left of it (spike 7); not solved.",
+      "   Labels: F_91F1768 lays a label's text out, and measures it at the label's world scale. A label in the doubled",
+      "   group laid out at G is placed wrong in its box (a count that changes during Double), so for that call the label's",
+      "   world scale reads the game's own, and the group is refreshed on the next frame: the text is laid out as at Normal",
+      "   and the game magnifies it with the group */",
+      "void swr_gs_exempt(u64 world); void swr_gs_shape(CPU* RESTRICT c, float* kx, float* ky);",
+      "void F_91D3E40(CPU* RESTRICT c, u64 e);",
+      "extern volatile int swr_gui_shape;",
+      "SWR_EXPORT volatile int swr_hud_mode;   /* H (runtime/assists.c): 0 Normal, 2 Double (1 is kept for Hidden) */",
+      "SWR_EXPORT volatile float swr_hud_grow[5];   /* H: G, then x and y moves (fractions of the screen), left group, right group */",
+      "static float swr_hud_g(void){ float g=swr_hud_grow[0]; return swr_hud_mode==2 && g>1.0f && g<=4.0f? g : 1.0f; }",
+      "/* H probe (SWR_HUD_PROBE=file) */",
+      "static FILE* swr_hud_pf; static int swr_hud_pon=-1; u32 swr_hud_frame;",
+      "FILE* swr_hud_logf(void){",
+      "  if(swr_hud_pon<0){ const char* e=getenv(\"SWR_HUD_PROBE\"); swr_hud_pon= e && *e; if(swr_hud_pon){ swr_hud_pf=fopen(e,\"w\"); if(!swr_hud_pf) swr_hud_pon=0; else setvbuf(swr_hud_pf,0,_IOLBF,0); } }",
+      "  return swr_hud_pon? swr_hud_pf : 0; }",
+      "/* a guest function called from here, with every register kept */",
+      "static int swr_hud_call(CPU* RESTRICT c, u64 x0, u64 fn, int dyn){",
+      "  u64 sx[32]; V128 sv[32]; u64 spc=c->pc; u32 n=c->n, z=c->z, cf=c->cf, vf=c->vf, fpsr=c->fpsr;",
+      "  memcpy(sx,c->x,sizeof sx); memcpy(sv,c->v,sizeof sv);",
+      "  c->x[0]=x0; c->x[30]=0x91E6558ull;",
+      "  if(dyn) CALLDYN(fn); else F_91D3E40(c,fn);",
+      "  int ok= c->pc==0x91E6558ull;",
+      "  memcpy(c->x,sx,sizeof sx); memcpy(c->v,sv,sizeof sv); c->pc=spc; c->n=n; c->z=z; c->cf=cf; c->vf=vf; c->fpsr=fpsr;",
+      "  return ok; }",
+      "/* the corner pieces: the game's own position and scale, and what was last written */",
+      "typedef struct { u64 o; f32 org[4], set[4]; u32 seen; int has; } SwrHudP;",
+      "static SwrHudP swr_hud_p[8];",
+      "/* as the game's own SetParent (F_91D3F74): every transform flag (the scale flag 0x10 makes the game apply the piece's",
+      "   scale to its children's offsets, F_91FB1BC), compose it now, and let it pass the change to its children (vtable +80) */",
+      "static void swr_hud_refresh(CPU* RESTRICT c, u64 o){",
+      "  u8* const M=c->mem;",
+      "  if(!RD8(o+388)){ WR8(o+388,1); swr_hud_call(c,o,RD64(RD64(o)+160),1); }",
+      "  WR8(o+387,1); WR32(o+324,0xFFFFFFFFu);",
+      "  swr_hud_call(c,o,0x91D3E40ull,0); swr_hud_call(c,o,RD64(RD64(o)+80),1); }",
+      "static u32 swr_hud_again, swr_hud_born, swr_hud_labs; static u64 swr_hud_cur;",
+      "static int swr_hud_piece(CPU* RESTRICT c, u64 o, float G, float kx, float ky){",
+      "  u8* const M=c->mem; int i, j=0;",
+      "  u32 mx=RD32(o+0x78), my=RD32(o+0x7C); if(mx>1 || my>1) return 0;   /* placed by X/Y (0) or about the parent's centre (1) */",
+      "  for(i=0;i<8;i++){ if(swr_hud_p[i].o==o) break; if(swr_hud_p[i].seen<swr_hud_p[j].seen) j=i; }",
+      "  if(i==8){ i=j; memset(&swr_hud_p[i],0,sizeof swr_hud_p[i]); swr_hud_p[i].o=o; }",
+      "  SwrHudP* p=&swr_hud_p[i]; p->seen=swr_hud_frame;",
+      "  f32* pr=(f32*)MP(o+0x80); f32* sc=(f32*)MP(o+0x94); f32 now[4]={pr[0],pr[1],sc[0],sc[1]};",
+      "  if(!p->has || memcmp(now,p->set,sizeof now)){ memcpy(p->org,now,sizeof now); p->has=1; }   /* the game's own values (new, or set by the game) */",
+      "  float cen= mx? 0.5f+p->org[0] : p->org[0]+(*(f32*)MP(o+0x8C))*0.5f; int s= cen<1.0f/3.0f? 0 : cen>2.0f/3.0f? 1 : -1;",
+      "  f32 t[4]; memcpy(t,p->org,sizeof t);",
+      "  if(G>1.0f && s>=0){ t[0]=p->org[0]+swr_hud_grow[1+2*s]/kx; t[1]=p->org[1]+swr_hud_grow[2+2*s]/ky; t[2]=p->org[2]*G; t[3]=p->org[3]*G; }",
+      "  memcpy(p->set,t,sizeof t);",
+      "  if(!memcmp(now,t,sizeof t)) return 0;",
+      "  pr[0]=t[0]; pr[1]=t[1]; sc[0]=t[2]; sc[1]=t[3];",
+      "  swr_hud_refresh(c,o);",
+      "  FILE* l=swr_hud_logf();",
+      "  if(l) fprintf(l,\"f%u piece %llx side %d G %.2f props %.4f,%.4f x%.3f,%.3f -> %.4f,%.4f x%.3f,%.3f\\n\",swr_hud_frame,(unsigned long long)o,s,G,",
+      "    now[0],now[1],now[2],now[3],t[0],t[1],t[2],t[3]);",
+      "  return 1; }",
+      "",
+      "/* F_91E6558 entry: x0 = the HUD (its GUI root) */",
+      "static void swr_hud_apply(CPU* RESTRICT c){",
+      "  u8* const M=c->mem; u64 hud=c->x[0]; swr_hud_frame++;",
+      "  if(hud!=swr_hud_cur){ swr_hud_cur=hud; swr_hud_born=swr_hud_frame; }",
+      "  if(swr_hud_frame-swr_hud_born<30) return;   /* half a second after the HUD is made: its pieces and their text are laid out */",
+      "  float G=swr_hud_g();",
+      "  u64 mm=0; { u64 p=RD64(hud+0x2C8); if(p) mm=RD64(p+0x10); }",
+      "  float kx, ky; swr_gs_shape(c,&kx,&ky);",
+      "  int w=0; FILE* l0=swr_hud_logf();",
+      "  if(l0 && swr_hud_frame%120==0) fprintf(l0,\"f%u G %.2f label layouts so far %u\\n\",swr_hud_frame,G,swr_hud_labs);",
+      "  if(l0 && swr_hud_frame==60) for(u64 n=RD64(hud+464), i=0; n && i<64; n=RD64(n+8), i++){ u64 o=RD64(n);",
+      "    if(o) fprintf(l0,\"list %llu obj %llx parent %llx%s modes %u,%u props %.4f,%.4f size %.4f,%.4f scale %.3f,%.3f flags %x\\n\",(unsigned long long)i,(unsigned long long)o,",
+      "      (unsigned long long)RD64(o+288),RD64(o+288)==hud? \" (root)\" : \"\",RD32(o+0x78),RD32(o+0x7C),*(f32*)MP(o+0x80),*(f32*)MP(o+0x84),*(f32*)MP(o+0x8C),*(f32*)MP(o+0x90),",
+      "      *(f32*)MP(o+0x94),*(f32*)MP(o+0x98),RD32(o+324)); }",
+      "  for(u64 n=RD64(hud+464), i=0; n && i<64; n=RD64(n+8), i++){ u64 o=RD64(n); if(!o || o==mm || RD64(o+288)!=hud) continue;",
+      "    w|=swr_hud_piece(c,o,G,kx,ky); }",
+      "  if(w) swr_hud_again=swr_hud_frame+30;   /* once more when the children have composed too */",
+      "  else if(swr_hud_again && swr_hud_frame>=swr_hud_again){ swr_hud_again=0;",
+      "    for(u64 n=RD64(hud+464), i=0; n && i<64; n=RD64(n+8), i++){ u64 o=RD64(n); if(!o || o==mm || RD64(o+288)!=hud) continue;",
+      "      for(int j=0;j<8;j++) if(swr_hud_p[j].o==o && memcmp(swr_hud_p[j].org,swr_hud_p[j].set,sizeof swr_hud_p[j].set)){ swr_hud_refresh(c,o); break; } } } }",
       "static void swr_mm_enter(CPU* RESTRICT c){",
-      "  u8* const M=c->mem; if(!swr_gui_shape) return; u64 p=RD64(c->x[0]+0x2C8); if(!p) return; u64 obj=RD64(p+0x10); if(obj) swr_gs_exempt(obj+0x38); }"
+      "  u8* const M=c->mem; if(!swr_gui_shape) return; u64 p=RD64(c->x[0]+0x2C8); if(!p) return; u64 obj=RD64(p+0x10); if(obj) swr_gs_exempt(obj+0x38); }",
+      "/* F_91F1768 (H): a label's text layout. x0 = the label; its world at +56, its own scale at +148 */",
+      "static u64 swr_lab_o; static f32 swr_lab_k[2];",
+      "static void swr_lab_enter(CPU* RESTRICT c){",
+      "  u8* const M=c->mem; swr_lab_o=0; float G=swr_hud_g(); if(!(G>1.0f)) return;",
+      "  u64 o=c->x[0]; f32* ok=(f32*)MP(o+56+28); float pk=*(f32*)MP(o+148);",
+      "  if(!(pk>0.0f) || fabsf(ok[0]/pk-G)>0.01f) return;   /* its world scale is G over its own: it is in the doubled group */",
+      "  swr_lab_o=o; swr_lab_k[0]=ok[0]; swr_lab_k[1]=ok[1]; ok[0]/=G; ok[1]/=G; }",
+      "static void swr_lab_exit(CPU* RESTRICT c){",
+      "  u8* const M=c->mem; if(!swr_lab_o) return; f32* ok=(f32*)MP(swr_lab_o+56+28); ok[0]=swr_lab_k[0]; ok[1]=swr_lab_k[1]; swr_lab_o=0;",
+      "  if(!swr_hud_again) swr_hud_again=swr_hud_frame+1; swr_hud_labs++; }"
      ]
     ],
     [
@@ -822,6 +925,13 @@
      28144,
      [
       " swr_mm_enter(c);   /* SWR GUI shape (A5) */"
+     ]
+    ],
+    [
+     28259,
+     28259,
+     [
+      " swr_hud_apply(c);   /* SWR HUD size (H): the HUD's per-frame update */"
      ]
     ],
     [
@@ -875,6 +985,20 @@
      34103,
      [
       " if(c->x[8]==0) goto L_91EA4E0;   /* SWR #73: empty OnEnergyRecover slot: skip the call instead of jumping to 0 */"
+     ]
+    ],
+    [
+     45154,
+     45154,
+     [
+      " swr_lab_enter(c);   /* SWR HUD size (H) */"
+     ]
+    ],
+    [
+     45750,
+     45750,
+     [
+      " swr_lab_exit(c);   /* SWR HUD size (H) */"
      ]
     ]
    ]
