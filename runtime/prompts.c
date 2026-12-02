@@ -99,6 +99,10 @@ static size_t ends(const char* s, const char* t){ size_t a=strlen(s), b=strlen(t
    of one language are kept (the language the game reads last) */
 void prompts_note_file(const char* path){
   size_t k;
+  if(g_opt_live_icons && (strstr(path,"texturetext_") || strstr(path,"nxcontrols"))){   /* E1: a button picture in use */
+    static char said[16][64]; static int n; const char* b=strrchr(path,'/'); b= b? b+1 : path; int seen=0;
+    for(int i=0;i<n;i++) if(!strncmp(said[i],b,63)) seen=1;
+    if(!seen && n<16){ snprintf(said[n++],64,"%s",b); LOG("button icons: the game reads %s, a button picture the icons do not redraw (docs/button-prompts.md)\n",b); } }
   if((k=ends(path,"_atlas.bctex")) && strstr(path,"fonts")){ if(strcmp(F.atlas,path)){ snprintf(F.atlas,sizeof F.atlas,"%s",path); F.seen|=1; } }
   else if((k=ends(path,"_32.bfont"))){ if(strcmp(F.font,path)){ snprintf(F.font,sizeof F.font,"%s",path); F.seen|=2; } }
   else if((k=ends(path,"_glyphtable.buct"))){ if(strcmp(F.table,path)){ snprintf(F.table,sizeof F.table,"%s",path); F.seen|=4; } } }
@@ -326,7 +330,10 @@ static void put_cell(const Cell* c, const Img* m){
       const float* q=m->p+((size_t)(Y-c->y)*m->w+(X-c->x))*4; for(int k=0;k<4;k++) px[i][k]=(u8)(clampf(q[k])*255.0f+0.5f); }
     u8 b[16]; prompts_bc3_encode((const u8(*)[4])px,b); write_block(o,b); } }
 static int g_applied_key=-1; static int g_last_family=FAM_NINTENDO;
+/* what apply drew last, for the runtime's own prompts (prompts_icon_rgba); the generation counts the changes */
+static struct { volatile int on, fam, swap; int map[16]; volatile unsigned gen; } A;
 static void apply(int on, int fam, const int map[16], int swap){
+  A.fam=fam; A.swap=swap; memcpy(A.map,map,sizeof A.map); A.on=on; A.gen++;
   for(int i=0;i<NPG;i++){ int g=glyph_of(PG[i].ch); if(g<0) continue; const short* r=F.gl[g]; if(r[2]<=0 || r[3]<=0) continue;
     Cell c={(u16)r[0],(u16)r[1],(u16)r[2],(u16)r[3],PG[i].btn,PG[i].kind};
     int pos= on? prompts_position(PG[i].btn,map,swap) : PG[i].btn;
@@ -350,3 +357,14 @@ void prompts_tick(void){
   { static int said; if(said<8){ said++; static const char* N[3]={"Nintendo","Xbox","PlayStation"};
       LOG("button icons: %s%s%s\n",g_opt_live_icons? N[fam] : "the game's own",swap? ", A and B swapped (menu)" : "",g_opt_pad_map[0]? ", controller_map applied" : ""); } }
   g_applied_key= g_opt_live_icons? key : -1; }
+unsigned prompts_generation(void){ return A.gen; }
+/* the icon for console button btn as a w x h straight RGBA picture, drawn like the font's cells (a disc for + and -),
+   for the prompts the runtime draws itself ("Hold - to skip", gpu_gl.c and snxvk hdr.c). 0 = draw the game's own */
+int prompts_icon_rgba(int btn, int w, int h, u8* out){
+  if(!A.on || F.state<=0 || btn<0 || btn>15) return 0;
+  int map[16]; memcpy(map,A.map,sizeof map); int fam=A.fam, pos=prompts_position(btn,map,A.swap);
+  if(pos<0 || (pos==btn && (fam==FAM_NINTENDO || (pos>=4 && pos<6) || pos>=12))) return 0;
+  int kind= btn<4? K_FACE : btn<6? K_STICK : btn<10? K_TAB : btn<12? K_PM_CIRCLE : K_DPAD;
+  Img m=icon(fam,pos,kind,w,h); if(!m.p) return 0;
+  for(int i=0;i<w*h*4;i++) out[i]=(u8)(clampf(m.p[i])*255.0f+0.5f);
+  free(m.p); return 1; }

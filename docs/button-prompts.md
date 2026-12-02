@@ -90,7 +90,7 @@ dialogs, menus, the map, tutorials, loading tips, the Samus menu and every langu
 | `{Sprites:LOCKED }` | GUI_DIFSELECTOR_GAMEMODE_HARD_LOCKED (difficulty select) | a lock, not a button | nothing to do |
 | gui/textures/texturetext_*.bctex, other than texturetext_a | no GUI script names them | button pictures, unused | nothing to do |
 | system/video/**/*.webm | ability, story, loading, title and hologram videos | no button prompts (sampled every 2 s) | nothing to do |
-| "Hold - to skip" | the runtime's own prompt (gpu_gl.c skip prompt, snxvk), skip_cutscenes | the game's - disc | not redrawn yet |
+| "Hold - to skip" | the runtime's own prompt (gpu_gl.c skip prompt, snxvk hdr.c), skip_cutscenes | the game's - disc | redrawn: the button that now does -, as a disc (prompts_icon_rgba) |
 | Play screen and F1 menu | dread_ui (launcher_prompts) | the runtime's own prompts | upstream's own choice, unchanged |
 
 ## Not covered
