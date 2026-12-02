@@ -374,7 +374,7 @@ static void ini_apply(const char* k, const char* v){
     else if(!strcmp(k,"video_block_copy")) g_opt_video_block_copy=atoi(v)!=0;
     else if(!strcmp(k,"audio_eos_sample_count")) {}   /* always on since v0.3.1: old .ini values (often 0) are ignored */
     else if(!strcmp(k,"audio_surround_downmix")) g_opt_audio_surround_downmix=atoi(v)!=0;
-    else if(!strcmp(k,"audio_channels")){ extern int g_opt_audio_51; g_opt_audio_51= !strcmp(v,"5.1"); }
+    else if(!strcmp(k,"audio_channels")){ extern int g_opt_audio_51, g_opt_audio_mono; g_opt_audio_51= !strcmp(v,"5.1"); g_opt_audio_mono= !strcmp(v,"mono"); }
     else if(!strcmp(k,"resolution")){ g_opt_resf=(float)atof(v); if(g_opt_resf<0.25f) g_opt_resf=0.25f; if(g_opt_resf>9.6f) g_opt_resf=9.6f; }   /* 9.6x = 16K at 16:9; the renderers lower it to what the GPU can hold */
     else if(!strcmp(k,"shadows")) g_opt_shadows=atoi(v);
     else if(!strcmp(k,"shadow_resolution")){ int s=atoi(v); g_opt_shadow_res= s>=4? 4 : s>=2? 2 : 1; }
@@ -415,6 +415,10 @@ static void ini_apply(const char* k, const char* v){
     else if(!strcmp(k,"fast_forward_hold")) g_opt_ff_hold=atoi(v)!=0;
     else if(!strcmp(k,"game_speed")){ g_opt_game_speed=atoi(v); if(g_opt_game_speed<50) g_opt_game_speed=50; if(g_opt_game_speed>100) g_opt_game_speed=100; }
     else if(!strcmp(k,"volume")){ g_opt_volume=atoi(v); if(g_opt_volume<0) g_opt_volume=0; if(g_opt_volume>200) g_opt_volume=200; }
+    else if(!strcmp(k,"music_volume")){ extern int g_opt_music_volume; g_opt_music_volume=atoi(v); if(g_opt_music_volume<0) g_opt_music_volume=0; if(g_opt_music_volume>100) g_opt_music_volume=100; }   /* audio.c */
+    else if(!strcmp(k,"fanfare_volume")){ extern int g_opt_fanfare_volume; g_opt_fanfare_volume=atoi(v); if(g_opt_fanfare_volume<0) g_opt_fanfare_volume=0; if(g_opt_fanfare_volume>100) g_opt_fanfare_volume=100; }
+    else if(!strcmp(k,"ambience_volume")){ extern int g_opt_ambience_volume; g_opt_ambience_volume=atoi(v); if(g_opt_ambience_volume<0) g_opt_ambience_volume=0; if(g_opt_ambience_volume>100) g_opt_ambience_volume=100; }
+    else if(!strcmp(k,"effects_volume")){ extern int g_opt_effects_volume; g_opt_effects_volume=atoi(v); if(g_opt_effects_volume<0) g_opt_effects_volume=0; if(g_opt_effects_volume>100) g_opt_effects_volume=100; }
     else if(!strcmp(k,"heap_max_mb")){ extern u64 g_heap_max; g_heap_max=(u64)atoi(v)<<20; }
     { extern void lsfg_ini(const char*, const char*); lsfg_ini(k,v); }
     { extern void assists_ini(const char*, const char*); assists_ini(k,v); }   /* assists.c */
@@ -465,7 +469,7 @@ static const IniOpt INI_GRAPHICS[]={
   {"dlss","0","1 = NVIDIA DLAA anti-aliasing (renderer=opengl or vulkan_native, RTX GPU, NVIDIA's nvngx_dlss.dll in the game folder: the Play screen downloads it from NVIDIA):\n;   DLSS at the internal resolution with the game's own motion vectors; the HUD is untouched. 0 = off"},
   {NULL,NULL,NULL}};
 static const IniOpt INI_PERF[]={
-  {"audio_channels","stereo","stereo, or 5.1: the game's six-channel mix (front, centre, LFE, rear) to a 5.1 speaker set\n;   (Windows; a stereo device gets Windows' own downmix)"},
+  {"audio_channels","stereo","stereo, mono (left and right both play the whole mix; applies live), or 5.1: the game's\n;   six-channel mix (front, centre, LFE, rear) to a 5.1 speaker set (Windows; a stereo device gets Windows' own downmix)"},
   {"audio_surround_downmix","0","1 = include all six audio channels in stereo output (experimental)"},
   {"fps_limit","1","1 = 60 FPS (the speed of a Switch), 0 = unlimited, or a cap: 30 and 40 save battery (#39), 90..240 for fast screens.\n;   The game measures real elapsed time, so it keeps its speed at any cap; slow-motion moments run at 60. F4 changes it in game"},
   {"video_async_retire","0","1 = retire obsolete video pictures on a bounded worker (experimental; restart required)"},
@@ -516,6 +520,10 @@ static const IniOpt INI_INPUT[]={
   {NULL,NULL,NULL}};
 static const IniOpt INI_AUDIO[]={
   {"volume","100","Master volume in percent (0-200, applies live)"},
+  {"music_volume","100","Music in percent of its level (0-100, applies live; 0 = no music): area, boss and title music and\n;   cutscene scores. Sound effects, ambience and voices keep their level"},
+  {"fanfare_volume","100","Item and upgrade jingles in percent of their level (0-100, applies live)"},
+  {"ambience_volume","100","Room ambience (wind, machines, water, creatures in the background) in percent (0-100, applies live)"},
+  {"effects_volume","100","Everything else in percent (0-100, applies live): sound effects, voices and menu sounds"},
   {NULL,NULL,NULL}};
 static const IniOpt INI_ASSIST[]={   /* assists.c */
   {"damage_taken","100","Damage Samus takes, in percent: 50 (half), 100 (as the game), 200 (double) or 400 (quadruple). Applies live"},
