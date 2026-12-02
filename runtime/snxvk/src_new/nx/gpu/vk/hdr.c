@@ -260,13 +260,6 @@ void vk_hdr_resolve(VkCommandBuffer cb, VkImage sc) {
                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     int peak = g_opt_hdr_peak > 0 ? g_opt_hdr_peak : backend_hdr_peak_nits();
     if (peak <= 0) peak = 400;
-    int paper = g_opt_hdr_paper > 0 ? g_opt_hdr_paper : 200;
-    struct {
-        float paper, peak, mode, aa, out_srgb, knee;
-        float ox, oy, ow, oh, oa, hold, bx, by, bw, bh;
-        float sharp; /* SWR: 0 off, else 0..1 (ini sharpening / 100) */
-    } pc = {(float)paper, (float)peak, (float)g_vk_sc_hdr, g_opt_aa ? 1.0f : 0.0f, g_vk.sc_srgb ? 1.0f : 0.0f, 0.75f};
-    pc.sharp = swr_sharp() > 0 ? (float)swr_sharp() / 100.0f : 0.0f;
     { /* SWR: live button icons changed: compose the prompt again (same size) and upload it again */
         extern unsigned prompts_generation(void); static unsigned gen; unsigned g = prompts_generation();
         if (g != gen && g_ovl_state == 2) {
@@ -276,6 +269,13 @@ void vk_hdr_resolve(VkCommandBuffer cb, VkImage sc) {
         }
         gen = g;
     }
+    int paper = g_opt_hdr_paper > 0 ? g_opt_hdr_paper : 200;
+    struct {
+        float paper, peak, mode, aa, out_srgb, knee;
+        float ox, oy, ow, oh, oa, hold, bx, by, bw, bh;
+        float sharp; /* SWR: 0 off, else 0..1 (ini sharpening / 100) */
+    } pc = {(float)paper, (float)peak, (float)g_vk_sc_hdr, g_opt_aa ? 1.0f : 0.0f, g_vk.sc_srgb ? 1.0f : 0.0f, 0.75f};
+    pc.sharp = swr_sharp() > 0 ? (float)swr_sharp() / 100.0f : 0.0f;
     if (g_ovl_state == 1) { /* SWR: first use: the prompt image to the GPU, in this frame's commands */
         VkBuffer sb; u64 so; u64 n = (u64)g_ovl_w * g_ovl_h * 4;
         u8* dst = vk_stage(n, 16, &sb, &so);
