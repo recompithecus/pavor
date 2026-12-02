@@ -592,7 +592,8 @@ static void page_gameplay() {
     draw_opt("skip_cutscenes");
 #endif
    
-    section("LOADING AND RIDES"); draw_opt("fast_loading"); draw_opt("fast_forward"); if (getb("fast_forward")) draw_opt("fast_forward_speed");
+    section("LOADING AND RIDES"); draw_opt("fast_loading"); draw_opt("fast_forward"); if (getb("fast_forward")) { draw_opt("fast_forward_speed"); draw_opt("fast_forward_hold"); }
+    section("ASSISTS"); draw_opt("hud_mode"); draw_opt("game_speed");
 }
 
 // ---------------------------------------------------------------- cheats (fe.h). The runtime's cheats.c parses the files, so the
@@ -682,6 +683,7 @@ static void page_cheats() {
                "Changes apply when the game starts, and the in-game menu (F1) switches them while you play.");
     static std::vector<CheatEntry> ch; if (g_focus_first || ch.empty()) ch = cheats_list();
     bool changed = false, files = false;
+    section("DAMAGE"); draw_opt("damage_taken");
     section("BUILT-IN");
     for (size_t i = 0; i < ch.size(); i++) {
         if (!ch[i].builtin) { files = true; continue; }
