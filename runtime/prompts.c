@@ -5,10 +5,12 @@
    glyph table system/fonts/symbols/<lang>_glyphtable.buct maps them to records in system/fonts/<lang>_32.bfont, and
    the records point at cells of textures/system/fonts/textures/<lang>_atlas.bctex (BC3, block linear). The runtime
    redraws those cells in the game's own GPU copy of the atlas, so every prompt changes within a frame, also text the
-   game laid out long before. Each cell shows the console button the glyph names, in the controller's family.
+   game laid out long before. Each cell resolves in four steps:
+     the console button the glyph names -> with menu_buttons=swap in a menu, A and B exchanged -> the physical position
+     that controller_map binds to it (the first one) -> that position's icon in the controller's family.
    The family comes from SDL's controller type of the pad the game reads (backend_pad_family_live), never its name:
    Xbox and unknown pads get Xbox icons, DualShock and DualSense PlayStation icons, Switch pads the game's own.
-   Nintendo icons are the game's own glyphs. Xbox face buttons are the game's discs with
+   Nintendo icons are the game's own glyphs (moved to the bound position). Xbox face buttons are the game's discs with
    the letter of that position; PlayStation shapes, Xbox Menu/View and PlayStation Options/Create are drawn here, and
    LB/RB/LT/RT, L1/R1/L2/R2 use the game's shoulder tab and its own font. Colours follow the Play screen's prompts
    (dread_ui/ui.cpp draw_prompt). No icon art ships with the runtime.
@@ -23,8 +25,10 @@
 #endif
 
 int g_opt_live_icons;   /* [Input] live_button_icons */
-extern char g_opt_button_icons[];
+extern char g_opt_button_icons[], g_opt_pad_map[];
 extern int backend_pad_family_live(void);   /* 0 none, 1 Xbox or other, 2 DualShock 4, 3 DualSense, 4 Switch */
+extern int g_opt_menu_swap;
+int g_menu_swap_now;   /* main.c swr_menu_buttons: A and B are exchanged now (menu_buttons=swap, a menu open) */
 extern void (*g_ww_touch)(u64);
 
 /* ------------------------------------------------------------------ the button glyphs (E1 table, text sites) */
@@ -62,6 +66,16 @@ int prompts_family(const char* choice, int pad, int* last){
   if(!strcmp(choice,"ps4") || !strcmp(choice,"ps5")) return FAM_PS;
   if(!strcmp(choice,"switch")) return FAM_NINTENDO;
   return *last;   /* auto: the pad's family; before any pad, the game's own */ }
+/* controller_map as swr_pad_remap reads it: map[physical]=console, identity when empty or malformed */
+void prompts_parse_map(const char* s, int map[16]){
+  int m[16], ok= s && *s; const char* p=s;
+  for(int i=0;i<16 && ok;i++){ char* e; long n=strtol(p,&e,10); if(e==p || n<-1 || n>15 || (i<15? *e!=',' : *e!=0)){ ok=0; break; } m[i]=(int)n; p=e+(i<15); }
+  for(int i=0;i<16;i++) map[i]= ok? m[i] : i; }
+/* the physical position that performs console button btn: the first one bound to it; -1 = none */
+int prompts_position(int btn, const int map[16], int menu_swap){
+  if(menu_swap && btn<2) btn^=1;   /* the swap turns physical A into the game's B in menus, and back */
+  for(int p=0;p<16;p++) if(map[p]==btn) return p;
+  return -1; }
 
 /* ------------------------------------------------------------------ the font, from the files the game read */
 typedef struct { const u8* next_in; unsigned avail_in; unsigned long total_in; u8* next_out; unsigned avail_out; unsigned long total_out;
@@ -312,12 +326,12 @@ static void put_cell(const Cell* c, const Img* m){
       const float* q=m->p+((size_t)(Y-c->y)*m->w+(X-c->x))*4; for(int k=0;k<4;k++) px[i][k]=(u8)(clampf(q[k])*255.0f+0.5f); }
     u8 b[16]; prompts_bc3_encode((const u8(*)[4])px,b); write_block(o,b); } }
 static int g_applied_key=-1; static int g_last_family=FAM_NINTENDO;
-static void apply(int on, int fam){
+static void apply(int on, int fam, const int map[16], int swap){
   for(int i=0;i<NPG;i++){ int g=glyph_of(PG[i].ch); if(g<0) continue; const short* r=F.gl[g]; if(r[2]<=0 || r[3]<=0) continue;
     Cell c={(u16)r[0],(u16)r[1],(u16)r[2],(u16)r[3],PG[i].btn,PG[i].kind};
-    int pos=PG[i].btn;
-    /* as the game draws it: off, or the Nintendo set, a stick or the d-pad */
-    if(!on || fam==FAM_NINTENDO || (pos>=4 && pos<6) || pos>=12){ put_cell(&c,NULL); continue; }
+    int pos= on? prompts_position(PG[i].btn,map,swap) : PG[i].btn;
+    /* as the game draws it: off, unbound, or the button's own place in the Nintendo set or on a stick or the d-pad */
+    if(!on || pos<0 || (pos==PG[i].btn && (fam==FAM_NINTENDO || (pos>=4 && pos<6) || pos>=12))){ put_cell(&c,NULL); continue; }
     Img m=icon(fam,pos,PG[i].kind,c.w,c.h); put_cell(&c,&m); free(m.p); } }
 /* main.c frametimer_poll, once a frame: cheap until something changes */
 void prompts_tick(void){
@@ -326,12 +340,13 @@ void prompts_tick(void){
   if(!F.state){ if(!g_opt_live_icons || !font_load()) return; }
   if(F.state<0) return;
   if(!F.gva){ if(!F.locating && g_opt_live_icons && !F.located_said){ F.located_said=1; F.locating=1; plat_thread(locate_thread,NULL,256*1024); } return; }
-  int fam=prompts_family(g_opt_button_icons,backend_pad_family_live(),&g_last_family);
-  int key= g_opt_live_icons? 1+fam : 0;
+  int map[16]; prompts_parse_map(g_opt_pad_map,map);
+  int fam=prompts_family(g_opt_button_icons,backend_pad_family_live(),&g_last_family), swap=g_opt_menu_swap && g_menu_swap_now;
+  int key= g_opt_live_icons? 1+fam*2+swap : 0; for(int i=0;i<16;i++) key=key*31+map[i]+1;
   if(key==g_applied_key) return;
   /* the game still holds the atlas where it was (it can reload its fonts) */
   if(!verify_at(F.gva,F.cur)){ LOG("button icons: the font atlas moved: looking for it again\n"); F.gva=0; F.located_said=0; memcpy(F.cur,F.sw,F.swn); g_applied_key=-1; return; }
-  apply(g_opt_live_icons,fam);
+  apply(g_opt_live_icons,fam,map,swap);
   { static int said; if(said<8){ said++; static const char* N[3]={"Nintendo","Xbox","PlayStation"};
-      LOG("button icons: %s\n",g_opt_live_icons? N[fam] : "the game's own"); } }
+      LOG("button icons: %s%s%s\n",g_opt_live_icons? N[fam] : "the game's own",swap? ", A and B swapped (menu)" : "",g_opt_pad_map[0]? ", controller_map applied" : ""); } }
   g_applied_key= g_opt_live_icons? key : -1; }
