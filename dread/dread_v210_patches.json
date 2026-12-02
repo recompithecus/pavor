@@ -769,7 +769,7 @@
   },
   "code_154.c": {
    "pristine": "64bcbf7ee0b0fcc6b042888bad3ec0c4bbd32c8690832de1b41171cd8d2fbe8d",
-   "result": "12cdb5a190d02b6acd831d67dacff2882ef98299b60761df0d7a8a0693c3d4aa",
+   "result": "c4d65e61f513d146a61618eba4d8e971976231b020c5c028b0db3b25c8fdd35b",
    "hunks": [
     [
      28255,
@@ -779,14 +779,16 @@
       "   (+1184; 0 = the game decides, 1 or 3 = shown, other values = hidden) and fades the HUD in or out (F_91E6E50) when the",
       "   result changes. Hidden (1) makes that state read as hidden, so the HUD fades out as in a cutscene. Dialogue, item",
       "   messages, the map and the menus are other screens and stay. 0 = the game's own HUD */",
-      "SWR_EXPORT volatile int swr_hud_mode;"
+      "SWR_EXPORT volatile int swr_hud_mode;",
+      "static int swr_hud_prev;   /* the mode this update saw last */"
      ]
     ],
     [
      28336,
      28337,
      [
-      " c->x[8]=(u64)(UNLIKELY(swr_hud_mode==1)? 2u : RD32((c->x[19]+1184)));   /* SWR hud_mode: Hidden reads as the forced-hidden state */"
+      " { int m_=swr_hud_mode, back_= swr_hud_prev==1 && m_!=1; swr_hud_prev=m_;   /* SWR hud_mode: Hidden reads as the forced-hidden state; */",
+      "   c->x[8]=(u64)(UNLIKELY(m_==1)? 2u : UNLIKELY(back_)? 1u : RD32((c->x[19]+1184))); }   /* back to Normal reads as shown once */"
      ]
     ],
     [
