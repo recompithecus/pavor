@@ -542,6 +542,47 @@
     ]
    ]
   },
+  "code_096.c": {
+   "pristine": "320ec4bce55f02b1c53f67893f2e1820e6819a781b3dbb024757a2c2f65ad5a6",
+   "result": "1656e8e4c7d263268950d2c7b17fbc4cd762494f89b66841b26a19c1f0431bc7",
+   "hunks": [
+    [
+     1,
+     1,
+     [
+      "/* SWR GUI shape (A5 spike 2): F_8B2156C composes a GUI object world transform (out x1/x19) from its parent world",
+      "   (x0/x20) and its own properties (x2): +0x08/+0x0C position, +0x10 angle, +0x14/+0x18 size, +0x1C/+0x20 scale, in",
+      "   fractions of the screen. Window shapes other than 16:9 stretch every piece. A piece placed directly on a parent that",
+      "   spans the screen on the stretched axis keeps its 16:9 pixel size and stays at the edge (or centre) it sits nearest:",
+      "   its position maps by A + (x - A) k about that anchor A and its size by k (16:9 over the base aspect, or the inverse",
+      "   for taller windows). Its children follow: their offset from it and their size take the same k, kept in the world",
+      "   struct +4 (the game zeroes +0..+7 there). Scale is left alone: labels draw their glyphs from it and already keep",
+      "   their shape. A piece that spans the axis itself (backdrop, fade, band) keeps covering it */",
+      "static void swr_gui_shape(CPU* RESTRICT c, u64 par, u64 out, int pos){",
+      "  u8* const M=c->mem;",
+      "  u32 bw=RD32(0x9A20E18ull), bh=RD32(0x9A20E1Cull); if(!bw || !bh) return;",
+      "  float a=(float)bw/(float)bh, r=16.0f/9.0f, q=a/r; if(q>0.99f && q<1.01f) return;",
+      "  int ax= a>r? 0 : 1; float k= a>r? r/a : a/r;",
+      "  f32* of=(f32*)MP(out+4); f32* op=(f32*)MP(out+8+4*ax); f32* os=(f32*)MP(out+0x14+4*ax); float osc=*(f32*)MP(out+0x1C+4*ax);",
+      "  if(pos){",
+      "    float pf=*(f32*)MP(par+4); if(!(pf>0.0f && pf<=1.0f)) pf=1.0f;",
+      "    float pp=*(f32*)MP(par+8+4*ax), pw=(*(f32*)MP(par+0x14+4*ax))*(*(f32*)MP(par+0x1C+4*ax)), w=(*os)*osc;",
+      "    if(pf<1.0f){ *op=pp+(*op-pp)*pf; *of=pf; }",
+      "    else if(pp>-0.002f && pp<0.002f && pw>0.98f && w<0.98f){ float x=*op, cen=x+w*0.5f, A= cen<1.0f/3.0f? 0.0f : cen>2.0f/3.0f? 1.0f : 0.5f;",
+      "      *op=A+(x-A)*k; *of=k; }",
+      "    else *of=1.0f; }",
+      "  { float f=*of; if(f>0.0f && f<1.0f) *os=(*os)*f; } }"
+     ]
+    ],
+    [
+     809,
+     809,
+     [
+      " swr_gui_shape(c,c->x[20],c->x[19],(int)(c->x[23]&1));   /* SWR GUI shape (A5) */"
+     ]
+    ]
+   ]
+  },
   "code_097.c": {
    "pristine": "f28dcb754fa4f22454d0c765b19674dec0970fcfe419dffa51918b7385f34ba8",
    "result": "4e8172b68d99c8a31614a11e55026362a515bd1f1c0ebccaff3083ee5aa3df44",
