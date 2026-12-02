@@ -407,6 +407,7 @@ static void ini_apply(const char* k, const char* v){
     else if(!strcmp(k,"volume")){ g_opt_volume=atoi(v); if(g_opt_volume<0) g_opt_volume=0; if(g_opt_volume>200) g_opt_volume=200; }
     else if(!strcmp(k,"heap_max_mb")){ extern u64 g_heap_max; g_heap_max=(u64)atoi(v)<<20; }
     { extern void lsfg_ini(const char*, const char*); lsfg_ini(k,v); }
+    { extern void assists_ini(const char*, const char*); assists_ini(k,v); }   /* assists.c */
     backend_ini(k,v); }
 
 void ini_load(const char* path){
@@ -504,6 +505,9 @@ static const IniOpt INI_INPUT[]={
 static const IniOpt INI_AUDIO[]={
   {"volume","100","Master volume in percent (0-200, applies live)"},
   {NULL,NULL,NULL}};
+static const IniOpt INI_ASSIST[]={   /* assists.c */
+  {"hud_mode","normal","normal = the game's HUD; hidden = no HUD (energy, missiles, minimap). Dialogue, item messages,\n;   the map and the menus stay. Applies live"},
+  {NULL,NULL,NULL}};
 /* front end (dread_ui/fe.cpp) and in-game menu (dread_ui/ov.cpp); the runtime itself only stores them */
 static const IniOpt INI_LAUNCHER[]={
   {"wait_for_shaders","1","1 = wait for new shaders before drawing (no missing objects, a short stutter the first time);\n;   0 = compile them in the background (no stutter, objects can pop in). Applies on the next start"},
@@ -528,9 +532,9 @@ static const IniOpt INI_DBG[]={
   {"profile","0","1 = write profile.txt every 10 seconds (CPU profiler)"},
   {NULL,NULL,NULL}};
 #ifndef SWR_RELEASE
-static const IniSec INI_SECS[]={{"Display",INI_DISPLAY},{"Graphics",INI_GRAPHICS},{"Performance",INI_PERF},{"Frame generation",INI_FG},{"Input",INI_INPUT},{"Audio",INI_AUDIO},{"Launcher",INI_LAUNCHER},{"Recording",INI_REC},{"Debug",INI_DBG},{NULL,NULL}};
+static const IniSec INI_SECS[]={{"Display",INI_DISPLAY},{"Graphics",INI_GRAPHICS},{"Performance",INI_PERF},{"Frame generation",INI_FG},{"Input",INI_INPUT},{"Audio",INI_AUDIO},{"Assists",INI_ASSIST},{"Launcher",INI_LAUNCHER},{"Recording",INI_REC},{"Debug",INI_DBG},{NULL,NULL}};
 #else
-static const IniSec INI_SECS[]={{"Display",INI_DISPLAY},{"Graphics",INI_GRAPHICS},{"Performance",INI_PERF},{"Input",INI_INPUT},{"Audio",INI_AUDIO},{"Launcher",INI_LAUNCHER},{"Recording",INI_REC},{"Debug",INI_DBG},{NULL,NULL}};
+static const IniSec INI_SECS[]={{"Display",INI_DISPLAY},{"Graphics",INI_GRAPHICS},{"Performance",INI_PERF},{"Input",INI_INPUT},{"Audio",INI_AUDIO},{"Assists",INI_ASSIST},{"Launcher",INI_LAUNCHER},{"Recording",INI_REC},{"Debug",INI_DBG},{NULL,NULL}};
 #endif
 static char g_ini_path[1400]; static u64 g_ini_mtime;
 
@@ -929,7 +933,7 @@ static void menu_trace(void){
         FILE* fp=fopen(path,"wb"); if(fp){ fwrite((const void*)GP(o),1,65536,fp); fclose(fp); } } }
     p= *e==','? e+1 : e; } }
 
-static void frametimer_poll(void){ extern void cheats_tick(void), amiibo_tick(void); frametimer_trace(); menu_trace(); cheats_tick(); amiibo_tick(); }
+static void frametimer_poll(void){ extern void cheats_tick(void), amiibo_tick(void), assists_tick(void); frametimer_trace(); menu_trace(); cheats_tick(); amiibo_tick(); assists_tick(); }
 
 /* menu_buttons=swap (#13): A and B exchanged while the game shows a menu, so confirm is on the bottom button and
    back on the right one there, while jump stays where it is. In a menu = no scenario loaded yet (title, file select:

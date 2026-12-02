@@ -597,6 +597,9 @@ static std::vector<Opt> build_options() {
     B("fast_loading", "Performance", "Gameplay", "Fast loading", LIVE_YES, "0", "Shortens the game's fixed 60 ms pauses during loads (about 1 s faster first load).");
     B("fast_forward", "Performance", "Gameplay", "Fast-forward toggle (Tab or L3+R3)", LIVE_YES, "0", "For elevator and train rides. Don't leave it on during play.");
     I("fast_forward_speed", "Performance", "Gameplay", "Fast-forward speed", LIVE_YES, "3", 2, 8, 1, "");
+    // Assists (assists.c)
+    C("hud_mode", "Assists", "Gameplay", "HUD", LIVE_YES, "normal", {{"normal", "Normal"}, {"hidden", "Hidden"}},
+      "Hidden: no energy, ammo or minimap on screen. Dialogue, item messages, the map and the menus stay.");
     // Audio
     I("volume", "Audio", "Audio", "Master volume", LIVE_YES, "100", 0, 200, 5, "");
     B("audio_surround_downmix", "Performance", "Audio", "Mix all six surround channels into stereo", LIVE_YES, "0", "");
