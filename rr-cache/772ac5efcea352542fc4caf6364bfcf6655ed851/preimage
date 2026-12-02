@@ -1,0 +1,1018 @@
+{
+ "format": 2,
+ "randovania_compatibility": 1,
+ "files": {
+  "code_006.c": {
+   "pristine": "8e58e3ecb5aa0d2005a7a918f1d0eef25ced955f820d2d837abf8f7cc7b3ab60",
+   "result": "e6233bf1383307d7ef2ae02c95cb6c725666fb1d838f9a9e04d252b6f2978177",
+   "hunks": [
+    [
+     24476,
+     24476,
+     [
+      " { u32 need_=(u32)c->x[23], cap_=(u32)c->x[8]; if(cap_<need_ && cap_<0x40000000u && cap_*2u>need_) c->x[23]=(u64)(cap_*2u); }   /* SWR: grow geometrically, the game grew 10 elements at a time (quadratic copying on big loads) */"
+     ]
+    ],
+    [
+     24546,
+     24546,
+     [
+      " { u32 need_=(u32)c->x[23], cap_=(u32)c->x[8]; if(cap_<need_ && cap_<0x40000000u && cap_*2u>need_) c->x[23]=(u64)(cap_*2u); }   /* SWR: grow geometrically on append too (the deserializer only appends; the game grew 10 elements at a time) */"
+     ]
+    ],
+    [
+     33333,
+     33333,
+     [
+      " { u32 need_=(u32)c->x[23], cap_=(u32)c->x[8]; if(cap_<need_ && cap_<0x40000000u && cap_*2u>need_) c->x[23]=(u64)(cap_*2u); }   /* SWR: grow geometrically, the game grew 10 elements at a time (quadratic copying on big loads) */"
+     ]
+    ],
+    [
+     33383,
+     33383,
+     [
+      " { u32 need_=(u32)c->x[23], cap_=(u32)c->x[8]; if(cap_<need_ && cap_<0x40000000u && cap_*2u>need_) c->x[23]=(u64)(cap_*2u); }   /* SWR: grow geometrically on append too (the deserializer only appends; the game grew 10 elements at a time) */"
+     ]
+    ]
+   ]
+  },
+  "code_010.c": {
+   "pristine": "e5f645d6d347e65ba3576bd41a0b99a7a16b4f32737d73bd089ab3f6cce3112c",
+   "result": "6049bf7c2238625aee2dc1541b4f2789b8fce472aa4645030c1ec2eb21b12363",
+   "hunks": [
+    [
+     41642,
+     41642,
+     [
+      "/* SWR disable FXAA (port of theboy181's patch \"Disable FXAA\", github.com/theboy181/switch-ptchtxt-mods, Dread v2.1.0, main+0x14E888 MOV W8,#1 -> #0):",
+      "   0x8153888 stores the FXAA-enabled flag at [renderer object + 0xC00]. With SWR_NO_FXAA=1 in the process environment",
+      "   (set by the launcher) it stores 0 and the game skips its FXAA pass: sharper at high internal resolutions and with DLAA. */",
+      "__declspec(dllimport) unsigned long __stdcall GetEnvironmentVariableA(const char*,char*,unsigned long);",
+      "static int swr_no_fxaa(void){ char b[8]; return GetEnvironmentVariableA(\"SWR_NO_FXAA\",b,sizeof b)>0 && b[0]=='1'; }"
+     ]
+    ],
+    [
+     41654,
+     41655,
+     [
+      " c->x[8]=(u64)((u32)(swr_no_fxaa()? 0 : 1));   /* SWR: FXAA on unless SWR_NO_FXAA=1 */"
+     ]
+    ]
+   ]
+  },
+  "code_011.c": {
+   "pristine": "289e28642249d66884704e0e3d2710519b2af54578ecbbfc5a4447605dd8cf6a",
+   "result": "f43e49c164e40240757a991ec5f9dff26de377ba0494d455b265a238f5d85794",
+   "hunks": [
+    [
+     1339,
+     1339,
+     [
+      "/* SWR texture pool (2x texture packs): the GPU memory manager (F_8158350) carves fixed pools (300, 1008, 208 MB) out of",
+      "   a parent mspace that F_8158790 builds on a static 1583 MB block in the main module. On PC the",
+      "   parent is instead built on a new block mapped with svcMapPhysicalMemory in the alias region (Dread maps none there),",
+      "   grown by exactly what the pools gain, and the pools are 3x. If the mapping fails: the game's own sizes. */",
+      "__declspec(dllimport) unsigned long __stdcall GetEnvironmentVariableA(const char*,char*,unsigned long);",
+      "static int swr_moved;   /* the parent got its new block */",
+      "static unsigned swr_scale(void){ char b[8]; unsigned x=3;   /* PC default: 3x the console pools (2x texture packs need it) */",
+      "  if(GetEnvironmentVariableA(\"SWR_TEX_POOL_X\",b,sizeof b)>0 && b[0]>='1' && b[0]<='3') x=(unsigned)(b[0]-'0');   /* tests: 1 = console sizes */",
+      "  return x; }",
+      "static unsigned swr_pool(unsigned v){ return swr_moved ? v*swr_scale() : v; }   /* <= 1008 MB * 3: fits, low 16 bits stay 0 */"
+     ]
+    ],
+    [
+     1356,
+     1357,
+     [
+      " c->x[21]=(u64)((u32)((c->x[21]&0xFFFFFFFF0000FFFFull)|swr_pool(314572800u)));   /* SWR texture pool: 300 MB pool */"
+     ]
+    ],
+    [
+     1427,
+     1428,
+     [
+      " c->x[21]=(u64)((u32)((c->x[21]&0xFFFFFFFF0000FFFFull)|swr_pool(1056964608u)));   /* SWR texture pool: 1008 MB pool */"
+     ]
+    ],
+    [
+     1483,
+     1484,
+     [
+      " c->x[21]=(u64)((u32)((c->x[21]&0xFFFFFFFF0000FFFFull)|swr_pool(218103808u)));   /* SWR texture pool: 208 MB pool */"
+     ]
+    ],
+    [
+     1706,
+     1706,
+     [
+      "static unsigned long long swr_parent(unsigned long long v){ unsigned long long g=0, s[3]={314572800u,1056964608u,218103808u};",
+      "  if(!swr_moved) return v; for(int i=0;i<3;i++) g+=s[i]*(swr_scale()-1); return v+g; }",
+      "static u64 swr_parent_base(CPU* RESTRICT c, u64 orig){",
+      "  if(swr_scale()==1) return orig;",
+      "  u64 x0=c->x[0], x1=c->x[1], pc=c->pc, addr=0x380000000ull;   /* alias region 0x300000000 + 2 GB */",
+      "  swr_moved=1; u64 size=(swr_parent(1659895808ull)+0xFFFull)&~0xFFFull;",
+      "  c->x[0]=addr; c->x[1]=size; c->rt->svc(c,0x2C);   /* svcMapPhysicalMemory */",
+      "  int ok=c->x[0]==0; c->x[0]=x0; c->x[1]=x1; c->pc=pc;",
+      "  if(!ok){ swr_moved=0; return orig; }",
+      "  return addr; }"
+     ]
+    ],
+    [
+     1713,
+     1715,
+     [
+      " c->x[0]=(u64)(swr_parent_base(c,RD64((c->x[0]+2904))));   /* SWR texture pool: a bigger block when asked for */",
+      " c->x[1]=(u64)(swr_parent(1659895808ull));"
+     ]
+    ],
+    [
+     9581,
+     9581,
+     [
+      "/* SWR 60 FPS cutscenes (port of theboy181's patch \"60fps\", github.com/theboy181/switch-ptchtxt-mods, Dread v2.1.0): with SWR_CUTSCENES_60FPS=1 in the",
+      "   process environment (set by the launcher) the NVN present-interval setter (cinematics ask for interval 2 = 30 FPS)",
+      "   leaves the interval alone (main+0x15943C B.EQ -> B), and F_919F320 (code_152.c) answers yes at once. The patch's",
+      "   third edit (main+0x159280 MOV W1,#1) is already the instruction in v2.1.0. */",
+      "__declspec(dllimport) unsigned long __stdcall GetEnvironmentVariableA(const char*,char*,unsigned long);",
+      "static int swr_cut60(void){ char b[8]; return GetEnvironmentVariableA(\"SWR_CUTSCENES_60FPS\",b,sizeof b)>0 && b[0]=='1'; }"
+     ]
+    ],
+    [
+     9592,
+     9593,
+     [
+      " if(c->z || swr_cut60()) goto L_815E47C;   /* SWR: 60 FPS cutscenes keep the interval */"
+     ]
+    ],
+    [
+     40073,
+     40074,
+     [
+      " c->x[20]=(u64)((u32)(1179648));   /* SWR particle staging: 8x the game's 144 KB per frame */"
+     ]
+    ],
+    [
+     40170,
+     40170,
+     [
+      "/* SWR particle pool: the game made 1024 particle vertex buffers (144 KB each) and took one per effect per frame,",
+      "   giving it back ~0.5 s later, with no bounds check: above 60 FPS more are in use at once and at 1025 it read past",
+      "   the pool and crashed. On PC: 2048 when the GPU memory pools are the PC sizes (swr_moved, texture pool above), with",
+      "   both pointer lists (free [GOT+1992], pending [GOT+2024]) moved to blocks of that size. The runtime reads",
+      "   swr_particle_pool for its pacing guard. */",
+      "SWR_EXPORT int swr_particle_pool = 1024;",
+      "static u64 swr_pool_n(void){ swr_particle_pool = swr_moved ? 2048 : 1024; return (u64)swr_particle_pool; }",
+      "static void swr_pool_list(CPU* RESTRICT c, u64 got){   /* a new list of swr_particle_pool slots for the GOT entry */",
+      "  c->x[0]=(u64)((u32)(swr_particle_pool*8)); c->x[1]=(u64)((u32)(48)); c->x[30]=135739732; F_8088BA0(c,134777760);",
+      "  if(c->x[0]){ u8* const M=c->mem; WR64(164409344ull+got,c->x[0]); } }"
+     ]
+    ],
+    [
+     40189,
+     40190,
+     [
+      " c->x[0]=(u64)((u32)(swr_pool_n()*16));   /* SWR particle pool: entries of 16 bytes */"
+     ]
+    ],
+    [
+     40193,
+     40194,
+     [
+      " c->x[8]=(u64)(c->x[0]+(u64)swr_particle_pool*16);"
+     ]
+    ],
+    [
+     40208,
+     40208,
+     [
+      " if(swr_particle_pool>1024){ u64 pool_=c->x[0]; swr_pool_list(c,1992); swr_pool_list(c,2024); c->x[0]=pool_; }   /* SWR particle pool: bigger lists */"
+     ]
+    ],
+    [
+     40290,
+     40291,
+     [
+      " (void)(subs64(c,c->x[25],(u64)swr_particle_pool*16));   /* SWR particle pool */"
+     ]
+    ]
+   ]
+  },
+  "code_014.c": {
+   "pristine": "c2460052f58de568e42e0965163d19bd4dd6652aabd1d4eac7c291628ee51842",
+   "result": "1dfc7568d394f439c66f64958450361f1b4e6923c9b818037430dd8bee9cd356",
+   "hunks": [
+    [
+     18147,
+     18147,
+     [
+      "/* SWR Hor+ culling (ultrawide pop-in): with Hor+ (see code_017.c F_821CEE0) the projection shows more to the sides than",
+      "   the camera's horizontal field of view at +128 (the 16:9 one), but the camera's visibility data was still made from it:",
+      "   +124 tan(hfov/2), which F_81BD3F8 builds the culling frustum corners from, and +616..+632 sin, cos, 1/cos, cos^2 and tan",
+      "   of hfov/2 + 1 degree (the game's own margin). So scenery and objects in the extra width were culled and popped in at",
+      "   the screen edges. After each of the four camera updates writes them (F_81BCBB8, F_81BCD80, F_81BD098, F_81BF374),",
+      "   this rewrites them from the horizontal field of view actually shown, 2 atan(tan(hfov/2) aspect / (16/9)), plus a small",
+      "   cushion. +128 and the projection stay as they are. 16:9 and narrower are unchanged. SWR_NO_HORPLUS=1 or",
+      "   SWR_NO_HORPLUS_CULL=1 = the game's own */",
+      "__declspec(dllimport) unsigned long __stdcall GetEnvironmentVariableA(const char*,char*,unsigned long);",
+      "extern double tan(double); extern double atan(double); extern float sinf(float); extern float cosf(float);",
+      "static int swr_hpcull_on(void){ static int v=-1; if(v<0){ char b[8];",
+      "  v= !(GetEnvironmentVariableA(\"SWR_NO_HORPLUS\",b,sizeof b)>0 && b[0]=='1') && !(GetEnvironmentVariableA(\"SWR_NO_HORPLUS_CULL\",b,sizeof b)>0 && b[0]=='1'); }",
+      "  return v; }",
+      "static void swr_hpcull(u8* const M, u64 cam){",
+      "  if(!swr_hpcull_on()) return;",
+      "  f32 asp=RDF32(cam+148), hfov=RDF32(cam+128);",
+      "  if(!(asp>16.0f/9.0f+0.001f) || !(asp<10.0f) || !(hfov>1.0f) || !(hfov<170.0f)) return;",
+      "  double t=tan((double)hfov*0.5*3.14159265358979323846/180.0)*(double)asp*(9.0/16.0)*1.04;   /* 4% cushion */",
+      "  double he=atan(t);",
+      "  f32 a=(f32)he+0.0174532924f;   /* the game's +1 degree */",
+      "  if(!(a<1.5533f)) a=1.5533f;    /* < 89 degrees */",
+      "  f32 s=sinf(a), co=cosf(a), sec=1.0f/co;",
+      "  *(f32*)MP(cam+616)=s; *(f32*)MP(cam+620)=co; *(f32*)MP(cam+624)=sec; *(f32*)MP(cam+628)=co*co; *(f32*)MP(cam+632)=sec*s;",
+      "  *(f32*)MP(cam+124)=(f32)t; }"
+     ]
+    ],
+    [
+     18270,
+     18270,
+     [
+      " swr_hpcull(M, c->x[19]);   /* SWR Hor+ culling */"
+     ]
+    ],
+    [
+     18370,
+     18370,
+     [
+      " swr_hpcull(M, c->x[19]);   /* SWR Hor+ culling */"
+     ]
+    ],
+    [
+     18637,
+     18637,
+     [
+      " swr_hpcull(M, c->x[19]);   /* SWR Hor+ culling */"
+     ]
+    ],
+    [
+     20948,
+     20948,
+     [
+      "/* SWR cheats: Free camera (swr_cheats bit 32, code_071.c). F_81BF374 builds a camera's view each frame from its eye",
+      "   (+168/+172/+176) and look-at point (+216/+220/+224). While the cheat is on, swr_cam_off (the runtime moves it with the right",
+      "   stick) is added to both. The game's own values are the base, taken again whenever the game writes new ones, so the offset",
+      "   never piles up on a camera that does not move; off, the game's values are put back */",
+      "extern volatile unsigned swr_cheats;",
+      "SWR_EXPORT volatile f32 swr_cam_off[3];",
+      "static struct { u64 o; f32 base[6], wrote[6]; } swr_fc[8]; static unsigned swr_fcn;",
+      "static void swr_freecam(u8* const M, u64 o){",
+      "  static const unsigned F[6]={168,172,176,216,220,224}; union{ u32 u; f32 f; } v; int k=-1, on=(swr_cheats&32u)!=0;",
+      "  for(int i=0;i<8;i++) if(swr_fc[i].o==o){ k=i; break; }",
+      "  if(k<0){ if(!on) return; k=(int)(swr_fcn++&7); swr_fc[k].o=o;",
+      "    for(int i=0;i<6;i++){ v.u=(u32)RD32((o+F[i])); swr_fc[k].base[i]=v.f; swr_fc[k].wrote[i]=v.f; } }",
+      "  for(int i=0;i<6;i++){ v.u=(u32)RD32((o+F[i])); if(v.f!=swr_fc[k].wrote[i]) swr_fc[k].base[i]=v.f;",
+      "    v.f=swr_fc[k].base[i]+(on? swr_cam_off[i%3] : 0.0f); WR32((o+F[i]),v.u); swr_fc[k].wrote[i]=v.f; }",
+      "  if(!on) swr_fc[k].o=0; }"
+     ]
+    ],
+    [
+     20961,
+     20961,
+     [
+      " swr_freecam(M, c->x[0]);   /* SWR cheats: Free camera */"
+     ]
+    ],
+    [
+     21028,
+     21028,
+     [
+      " swr_hpcull(M, c->x[19]);   /* SWR Hor+ culling */"
+     ]
+    ],
+    [
+     39763,
+     39763,
+     [
+      "/* SWR loading_60fps: when SWR_LOADING_60=1 is in the process environment (set by the launcher),",
+      "   the loading-screen render thread (elevators, trains, area loads) sleeps 16 ms per frame instead of 30. */",
+      "__declspec(dllimport) unsigned long __stdcall GetEnvironmentVariableA(const char*,char*,unsigned long);",
+      "static int swr_l60(void){ char b[8]; return GetEnvironmentVariableA(\"SWR_LOADING_60\",b,sizeof b)>0 && b[0]=='1'; }   /* read every frame: cheap, and lets tests switch it mid-run */"
+     ]
+    ],
+    [
+     39818,
+     39819,
+     [
+      " c->x[1]=(u64)((u32)(swr_l60()? 16 : 30));   /* SWR loading_60fps: loading-screen render sleep 30 ms -> 16 ms */"
+     ]
+    ]
+   ]
+  },
+  "code_015.c": {
+   "pristine": "a70bcd46deade7f366d1bef0f5864fd9f7933c3b5ddf969dba0f202860294c50",
+   "result": "84737999361992910de2718b63becded00e33382e8d4afb4c711daddebcd4a45",
+   "hunks": [
+    [
+     34381,
+     34381,
+     [
+      " /* SWR texel-row upload: one nvnTextureWriteTexels call per row of the dirty",
+      "    rectangle instead of one per texel. Same function pointer, texture, data",
+      "    and return address; only when the rectangle lies strictly inside an RGBA8",
+      "    (format 37) texture, otherwise the original per-texel loop below runs. */",
+      " { u64 b_=1985589248; u32 lx_=RD32(b_+1600), hx_=RD32(b_+1604), ly_=RD32(b_+1608), hy_=RD32(b_+1612);",
+      "   u64 o_=c->x[19], d_=RD64(b_+1712);",
+      "   if(o_ && d_ && lx_<=hx_ && ly_<=hy_ && hx_<RD32(o_) && hy_<RD32(o_+4) && RD32(o_+12)==37){",
+      "     u64 f_=RD64(RD64(164405248+768)); c->x[31]=(u64)(c->x[31]-32);",
+      "     for(u32 y_=ly_; y_<=hy_; y_++){",
+      "       u64 s_=c->x[31]; WR32(s_,lx_); WR32(s_+4,y_); WR32(s_+8,0); WR32(s_+12,hx_-lx_+1); WR32(s_+16,1); WR32(s_+20,1);",
+      "       c->x[0]=(u64)(o_+24); c->x[1]=0; c->x[2]=(u64)(s_); c->x[3]=(u64)(d_+((u64)(u32)((u32)lx_+((u32)y_<<10))<<2));",
+      "       c->x[30]=136210232; CALLDYN(f_); if(UNLIKELY(c->pc!=136210232)) return; }",
+      "     c->x[31]=(u64)(c->x[31]+32);",
+      "     goto L_81E675C; } }"
+     ]
+    ]
+   ]
+  },
+  "code_017.c": {
+   "pristine": "edff8041521b19ebad7c077414343c68aa513e72abf1f1bf65f73746e895270c",
+   "result": "f0a6b12000394e51792e82ae12e6445a2c84684862cc147fb8a2d72fa59349de",
+   "hunks": [
+    [
+     30139,
+     30139,
+     [
+      "/* SWR Hor+ (GitHub #19): F_821CEE0(hfov degrees, aspect) turns the camera's horizontal field of view into the vertical",
+      "   one, 2 atan(tan(hfov/2) / aspect), which F_807EA04 builds the projection from with the real aspect. So a picture",
+      "   wider than 16:9 (ultrawide=1/4, 21:9 / 32:9) lost height (zoomed in) instead of gaining width. The aspect here is",
+      "   capped at 16:9: the vertical view stays the 16:9 one and the extra width shows more to the sides. 16:9 and narrower",
+      "   (16:10) are unchanged. SWR_NO_HORPLUS=1 = the game's own (tests) */",
+      "__declspec(dllimport) unsigned long __stdcall GetEnvironmentVariableA(const char*,char*,unsigned long);",
+      "static int swr_horplus(void){ static int v=-1; if(v<0){ char b[8]; v= !(GetEnvironmentVariableA(\"SWR_NO_HORPLUS\",b,sizeof b)>0 && b[0]=='1'); } return v; }",
+      "/* SWR 16:10 camera (GitHub #83): a picture narrower than 16:9 (16:10) keeps the 16:9 width and sees more vertically, but",
+      "   the gameplay camera worked out its view from that taller picture: in rooms whose camera limits fit the 16:9 view but",
+      "   not the taller one it jumped to another part of the room and lost Samus (every jump in the Artaria cave right of the",
+      "   first save station). The game camera's own logic (the 9 calls below, each after F_8137FA0 = the active game camera)",
+      "   now gets the 16:9 aspect; the renderer's 6 calls keep the real one, so the picture keeps its extra height. Like the",
+      "   Z-57 spawn check in F_821E588, the game plays as at 16:9 and the extra rows only show more. Bit-by-bit MEASURED:",
+      "   each of the calls returning to 8769E90 / 876A788 / 8A263D0 alone stopped the jump, render-side calls change the picture */",
+      "static int swr_cam_logic(u64 ra){ switch(ra){ case 0x87691A4: case 0x8769E90: case 0x876A5A8: case 0x876A788: case 0x879D5AC:",
+      "  case 0x8A263D0: case 0x8E99F34: case 0x90EA48C: case 0x90EA5A4: return 1; } return 0; }"
+     ]
+    ],
+    [
+     30155,
+     30155,
+     [
+      " if(swr_horplus() && c->v[8].f[0]>16.0f/9.0f) c->v[8].f[0]=16.0f/9.0f;   /* SWR Hor+: the aspect capped at 16:9 */",
+      " if(c->v[8].f[0]<16.0f/9.0f && swr_cam_logic(c->x[30])) c->v[8].f[0]=16.0f/9.0f;   /* SWR 16:10 camera (#83): game camera logic sees 16:9 */"
+     ]
+    ],
+    [
+     32291,
+     32291,
+     [
+      "/* SWR spawn view: F_821E588 is the game's \"is this point on screen\" check. A spawn point without bAllowSpawnInFrustum",
+      "   waits until it is off screen (F_912F558, code_148.c). At 16:10 (1440x900) the points this check sees land at exactly 0.9",
+      "   times their 16:9 (1600x900) pixels, so the 16:9 picture is its top 810 rows and the rows below are extra. A spawn point",
+      "   in those rows never spawned and Experiment No. Z-57 was gone after its intro (MEASURED: its spawn point at 16:9 is row 929",
+      "   of 900, off screen). While F_912F558 asks (swr_spawn_cpu is its thread's CPU, other threads are not affected), a point in",
+      "   a taller picture counts as on screen only in the rows 16:9 would show. Within 1% of 16:9 (rounding of the resolution",
+      "   scale), and on wider pictures, nothing changes. Everything else that asks still sees the whole picture */",
+      "void* swr_spawn_cpu;",
+      "static int swr_spawn_view(u32 py,u32 w,u32 h){",
+      "  if((u64)w*900<(u64)h*1584) return py<=(u32)((u64)w*9/16);",
+      "  return 1; }"
+     ]
+    ],
+    [
+     32353,
+     32353,
+     [
+      " u32 swr_w=(u32)c->x[10], swr_h=(u32)c->x[9];   /* SWR spawn view: the picture, before the compare below reuses them */"
+     ]
+    ],
+    [
+     32362,
+     32362,
+     [
+      " if(c->x[0] && swr_spawn_cpu==(void*)c) c->x[0]=(u64)(u32)swr_spawn_view(RD32((c->x[31]+40)),swr_w,swr_h);   /* SWR spawn view */"
+     ]
+    ],
+    [
+     42046,
+     42047,
+     [
+      " c->x[10]=(u64)((u32)(672));   /* SWR: Resume leaves a finished (13) or finishing (10) movie alone; the title intro never ended when A was released just as it finished */"
+     ]
+    ]
+   ]
+  },
+  "code_043.c": {
+   "pristine": "fec56f7c7748830ffcb82c00e522bf5e1bbf76613d289dcab2fc42107ba2a31d",
+   "result": "2b6538202f31f090d3fdd2178c072542b7972df3daeda08dc8291e1b34238dff",
+   "hunks": [
+    [
+     16245,
+     16245,
+     [
+      "extern volatile unsigned swr_cheats;   /* SWR cheats (code_071.c): 4 = an E.M.M.I. grab always ends in a break-free */"
+     ]
+    ],
+    [
+     16261,
+     16262,
+     [
+      " c->x[8]=(u64)((swr_cheats&4u)? 1u : RD8((c->x[8]+92)));   /* SWR cheats: the E.M.M.I. grab sees Samus's can't-die flag (life +92): she breaks free */"
+     ]
+    ],
+    [
+     16719,
+     16720,
+     [
+      " c->x[8]=(u64)((swr_cheats&4u)? 1u : RD8((c->x[8]+92)));   /* SWR cheats: the E.M.M.I. grab sees Samus's can't-die flag (life +92): she breaks free */"
+     ]
+    ],
+    [
+     21773,
+     21774,
+     [
+      " c->x[8]=(u64)((swr_cheats&4u)? 1u : RD8((c->x[8]+92)));   /* SWR cheats: the E.M.M.I. grab sees Samus's can't-die flag (life +92): she breaks free */"
+     ]
+    ],
+    [
+     21922,
+     21923,
+     [
+      " c->x[8]=(u64)((swr_cheats&4u)? 1u : RD8((c->x[8]+92)));   /* SWR cheats: the E.M.M.I. grab sees Samus's can't-die flag (life +92): she breaks free */"
+     ]
+    ]
+   ]
+  },
+  "code_053.c": {
+   "pristine": "266050a8af9d1664ed810cbf83d0199985176c5b2570b629b172d5112d76450b",
+   "result": "0b4e5318357f0e24f86a7c94729c5d63d5caa80f6a9e34b28e041615dc5c6f80",
+   "hunks": [
+    [
+     1805,
+     1805,
+     [
+      "/* SWR above 60 FPS: F_862B818 is the \"onimpact\" handler. At 60 FPS an acid ball touches the ground about once and bursts; faster",
+      "   than that the balls stay on the ground and the handler ran on almost every frame, restarting the \"onimpact\" action and its",
+      "   effects (25x the effect spawns at 240, the screen full of splashes, 75-100 FPS). Above 75 FPS (the game's frame counter",
+      "   against the clock) it runs at most once per 1/60 s per object, its cadence at 60; at 60 FPS this never applies.",
+      "   SWR_NO_IMPACT_60=1: off (tests) */",
+      "__declspec(dllimport) unsigned long __stdcall GetEnvironmentVariableA(const char*,char*,unsigned long);",
+      "typedef struct { u64 key, t; } SwrImp60;",
+      "static SwrImp60 swr_imp60[4096];",
+      "static int swr_impact60(CPU* RESTRICT c, u64 key){",
+      "  u8* const M=c->mem; static int off=-1; static u64 lf_t, lf_n; static int fast;",
+      "  if(off<0){ char b[4]; off= GetEnvironmentVariableA(\"SWR_NO_IMPACT_60\",b,sizeof b)>0 && b[0]=='1'; }",
+      "  if(off || !key) return 0;",
+      "  u64 now=c->rt->ticks();",
+      "  { u64 fa=RD64(164409344ull+2008); u64 fn= fa? RD32(fa) : 0;   /* the game's frame counter (as swr_spawn_ok, code_149.c) */",
+      "    if(fn!=lf_n && lf_t && now-lf_t<38400000ull) fast= (now-lf_t)/(fn>lf_n? fn-lf_n : 1) < 256000ull;   /* under 13.3 ms a frame */",
+      "    if(fn!=lf_n){ lf_n=fn; lf_t=now; } }",
+      "  if(!fast) return 0;",
+      "  u32 h=(u32)((key*0x9E3779B97F4A7C15ull)>>52)&4095; SwrImp60* e=0;",
+      "  for(int q=0;q<8;q++){ SwrImp60* s=&swr_imp60[(h+q)&4095]; if(s->key==key){ e=s; break; } if(!e && (!s->key || now-s->t>76800000ull)) e=s; }",
+      "  if(e && e->key==key && now-e->t<320000ull) return 1;   /* 1/60 s at 19.2 MHz */",
+      "  if(e){ e->key=key; e->t=now; }",
+      "  return 0; }"
+     ]
+    ],
+    [
+     1809,
+     1809,
+     [
+      " { u64 k_=RD64(c->x[0]+48); k_= k_? RD64(k_+744) : 0; if(swr_impact60(c,k_)){ c->x[0]=1; c->pc=c->x[30]; return; } }   /* SWR: once per 1/60 s above 60 FPS */"
+     ]
+    ]
+   ]
+  },
+  "code_071.c": {
+   "pristine": "46f841ae1a696795d2500e6420315b12eec6f062ec31006ffc282fd90322d895",
+   "result": "8ea02c45737f383f236c249cdcc043d9c677ccd25d49c3887150a8456ba1715f",
+   "hunks": [
+    [
+     28363,
+     28363,
+     [
+      "/* SWR cheats (GitHub issue #70): the runtime's built-in cheats (cheats.c) set these bits, the game patches read them.",
+      "   1 missiles and 2 power bombs don't go down (below), 4 an E.M.M.I. grab always ends in a break-free (code_043.c),",
+      "   8 Samus's energy doesn't go down (code_150.c) */",
+      "SWR_EXPORT volatile unsigned swr_cheats;"
+     ]
+    ],
+    [
+     28386,
+     28387,
+     [
+      " SETSB(1,(swr_cheats&1u)? 0ull : 0xBF800000ull);   /* SWR cheats: infinite missiles (the game adds -1 here) */"
+     ]
+    ],
+    [
+     39502,
+     39503,
+     [
+      " SETSB(1,(swr_cheats&2u)? 0ull : 0xBF800000ull);   /* SWR cheats: infinite power bombs (the game adds -1 here) */"
+     ]
+    ]
+   ]
+  },
+  "code_087.c": {
+   "pristine": "b15f9d88ed64d5b0d52be9eb8289fed4dfd319178f21bae3065a12cf612a5757",
+   "result": "0a11deda16673ae8f004bdcf2ece66e9b1045c38647e849e2ecda5a6b4d559f4",
+   "hunks": [
+    [
+     18922,
+     18922,
+     [
+      "/* SWR cheats (code_071.c swr_cheats bit 16, Infinite Aeion): F_8A24A98(object, value) sets a special-energy gauge. Samus's",
+      "   Aeion is the object at Samus +736 -> +232 -> +16 (the HUD reads it so, code_154.c F_91E9A28): only that one is held */",
+      "extern volatile unsigned swr_cheats;",
+      "static int swr_samus_aeion(u8* const M, u64 obj){ u64 g=RD64(RD64(164360192+136)), t= g? RD64(g+10680) : 0, p= t? RD64(t+16) : 0;",
+      "  u64 a= p? RD64(p+736) : 0; a= a? RD64(a+232) : 0; a= a? RD64(a+16) : 0; return a && a==obj; }"
+     ]
+    ],
+    [
+     18934,
+     18934,
+     [
+      " if(UNLIKELY(swr_cheats&16u) && swr_samus_aeion(M,c->x[0])){ union{ u32 u; f32 f; } cur_; cur_.u=(u32)RD32((c->x[0]+68)); if(c->v[0].f[0]<cur_.f) SETS(0,cur_.f); }   /* SWR cheats: Infinite Aeion (a drain becomes \"no change\") */"
+     ]
+    ]
+   ]
+  },
+  "code_096.c": {
+   "pristine": "320ec4bce55f02b1c53f67893f2e1820e6819a781b3dbb024757a2c2f65ad5a6",
+   "result": "c6f2c2deca94ac2c12f143bb12eed117f5d8e9108c5ec314b14b0b8240793d18",
+   "hunks": [
+    [
+     1,
+     1,
+     [
+      "/* SWR GUI shape (A5, aspect=window): F_8B2156C composes a GUI object world transform (out x1/x19) from its parent",
+      "   world (x0/x20) and its own properties (x2): +0x08/+0x0C position, +0x10 angle, +0x14/+0x18 size, +0x1C/+0x20 scale,",
+      "   in fractions of the screen. A window shape other than 16:9 stretches every piece. With swr_gui_shape set (the",
+      "   runtime sets it for aspect=window only), a piece placed directly on a parent that spans the screen on the stretched",
+      "   axis keeps its 16:9 pixel size and stays at the edge (or centre) it sits nearest: its position maps about that",
+      "   anchor A by A + (x - A) k and its size by k (16:9 over the base aspect, or the inverse for taller windows). Its",
+      "   children follow: their offset from it and their size take the same k. The factor of each world struct is kept in a",
+      "   table here, not in game memory. Scale is left alone: labels draw their glyphs from it and already keep their shape.",
+      "   A piece that spans the axis itself (backdrop, fade, band) keeps covering it */",
+      "SWR_EXPORT volatile int swr_gui_shape;",
+      "typedef struct { f32 f, off, A; u32 has, t, ex; } SwrGs;",
+      "static u64 swr_gs_key[65536]; static SwrGs swr_gs_v[65536]; static u32 swr_gs_now;",
+      "static SwrGs* swr_gs_slot(u64 a, int make){   /* open addressing; when full, the entry touched longest ago goes */",
+      "  u64 h=((a>>3)*0x9E3779B97F4A7C15ull)>>48; u64 old=h; u32 ot=0xFFFFFFFFu;",
+      "  for(int i=0;i<32;i++){ u64 j=(h+i)&65535; if(swr_gs_key[j]==a){ swr_gs_v[j].t=swr_gs_now; return &swr_gs_v[j]; }",
+      "    if(!swr_gs_key[j]){ if(!make) return 0; old=j; ot=0; break; }",
+      "    if(swr_gs_v[j].t<ot){ ot=swr_gs_v[j].t; old=j; } }",
+      "  if(!make) return 0;",
+      "  swr_gs_key[old]=a; swr_gs_v[old].f=1.0f; swr_gs_v[old].off=0.0f; swr_gs_v[old].A=0.0f; swr_gs_v[old].ex=0; swr_gs_v[old].has=0; swr_gs_v[old].t=swr_gs_now; return &swr_gs_v[old]; }",
+      "static u64 swr_gs_upar; static f32 swr_gs_uf; static int swr_gs_uax;",
+      "static int swr_gs_axis(CPU* RESTRICT c, float* k){   /* -1: nothing to do */",
+      "  u8* const M=c->mem;",
+      "  if(!swr_gui_shape) return -1;",
+      "  u32 bw=RD32(0x9A20E18ull), bh=RD32(0x9A20E1Cull); if(!bw || !bh) return -1;",
+      "  float a=(float)bw/(float)bh, r=16.0f/9.0f, q=a/r; if(q>0.99f && q<1.01f) return -1;",
+      "  *k= a>r? r/a : a/r; return a>r? 0 : 1; }",
+      "/* entry: the game composes the child from its parent's world size (anchors RightX/CenterX, pivots). Give it the",
+      "   parent's own size for that, so the child's offset comes out as the game lays it out; the exit maps it */",
+      "static void swr_gui_shape_enter(CPU* RESTRICT c){",
+      "  u8* const M=c->mem; float k; int ax=swr_gs_axis(c,&k); swr_gs_upar=0; if(ax<0) return;",
+      "  if(c->x[30]==0x91F1E14ull) return;   /* glyphs of a label: laid out in pixels, they keep the label's own frame */",
+      "  u64 par=c->x[0]; SwrGs* ps=swr_gs_slot(par,0); if(!ps || !(ps->f>0.0f && ps->f<1.0f)) return;",
+      "  f32* s=(f32*)MP(par+0x14+4*ax); *s=(*s)/ps->f; swr_gs_upar=par; swr_gs_uf=ps->f; swr_gs_uax=ax; }",
+      "static void swr_gui_shape_fix(CPU* RESTRICT c, u64 par, u64 out, int pos){",
+      "  u8* const M=c->mem;",
+      "  if(swr_gs_upar==par && par){ f32* s=(f32*)MP(par+0x14+4*swr_gs_uax); *s=(*s)*swr_gs_uf; swr_gs_upar=0; }",
+      "  float k; int ax=swr_gs_axis(c,&k); if(ax<0) return;",
+      "  int glyph= RD64(c->x[31]+0x38)==0x91F1E14ull;",
+      "  f32* op=(f32*)MP(out+8+4*ax); f32* os=(f32*)MP(out+0x14+4*ax); float osc=*(f32*)MP(out+0x1C+4*ax);",
+      "  SwrGs* ps=swr_gs_slot(par,0); float pf= ps && ps->f>0.0f && ps->f<1.0f? ps->f : 1.0f;",
+      "  float pp=*(f32*)MP(par+8+4*ax), pw=(*(f32*)MP(par+0x14+4*ax))*(*(f32*)MP(par+0x1C+4*ax)), w=(*os)*osc;",
+      "  if(glyph) return;",
+      "  swr_gs_now++; SwrGs* g=swr_gs_slot(out,1);",
+      "  if(pos || !g->has){ g->off=*op-pp; g->has=1; }   /* the game's own offset from its parent, kept for the frames it does not recompute it */",
+      "  float x=pp+g->off, f=1.0f, A=0.0f;",
+      "  if(g->ex){ if(ps && pf<1.0f) ps->ex=1; }   /* left as the game lays it out, and so is the piece it belongs to */",
+      "  else if(pf<1.0f){ x=pp+g->off*pf; f=pf; A=ps->A; }",
+      "  else if(pp>-0.002f && pp<0.002f && pw>0.98f && w<0.98f){ float cen=x+w*0.5f; A= cen<1.0f/3.0f? 0.0f : cen>2.0f/3.0f? 1.0f : 0.5f;",
+      "    x=A+(x-A)*k; f=k; }",
+      "  *op=x; g->f=f; g->A=A; *os=(*os)*f;",
+      "  }",
+      "/* for code_154.c: the minimap draws its view from its GUI object's properties, not from the world transform mapped",
+      "   here, so that object (and the piece it belongs to) keeps the game's own layout: stretched, but under its frame */",
+      "void swr_gs_exempt(u64 world){ swr_gs_now++; SwrGs* g=swr_gs_slot(world,1); if(g) g->ex=1; }"
+     ]
+    ],
+    [
+     727,
+     727,
+     [
+      " swr_gui_shape_enter(c);   /* SWR GUI shape (A5) */"
+     ]
+    ],
+    [
+     809,
+     809,
+     [
+      " swr_gui_shape_fix(c,c->x[20],c->x[19],(int)(c->x[23]&1));   /* SWR GUI shape (A5) */"
+     ]
+    ]
+   ]
+  },
+  "code_097.c": {
+   "pristine": "f28dcb754fa4f22454d0c765b19674dec0970fcfe419dffa51918b7385f34ba8",
+   "result": "4e8172b68d99c8a31614a11e55026362a515bd1f1c0ebccaff3083ee5aa3df44",
+   "hunks": [
+    [
+     2005,
+     2005,
+     [
+      " /* SWR #53: map pan velocities are tuned per 60 Hz frame; zoom already uses the incoming delta. */",
+      " SETS(2,c->v[2].f[0]*(60.0f*c->v[8].f[0]));"
+     ]
+    ]
+   ]
+  },
+  "code_125.c": {
+   "pristine": "d24016ca0104637dbbad449263dee2417f2f1e973b3a5e8ced16856c8f0559fd",
+   "result": "e8fc0537b4b9ac16bd0c56c56db9892f339bcc47481b38e7e7729e5d6aed9b9d",
+   "hunks": [
+    [
+     32956,
+     32956,
+     [
+      "extern volatile int swr_hud_mode;   /* SWR hud_mode (code_154.c) */"
+     ]
+    ],
+    [
+     33059,
+     33059,
+     [
+      " if(UNLIKELY(swr_hud_mode==1)) c->x[0]=1;   /* SWR hud_mode (code_154.c): Hidden hides the minimap view too */"
+     ]
+    ]
+   ]
+  },
+  "code_127.c": {
+   "pristine": "85c70563edb6e3e593b5de9e71f32bc2416e1cb5a1066971c8dd96a0e023beb7",
+   "result": "9e65e8ffc05ac3dcca4f1c84966569f0616aa51eae0b4120ef88aab51cf5e1e6",
+   "hunks": [
+    [
+     31612,
+     31612,
+     [
+      "/* SWR skip_cutscenes, intro pages: with SWR_SKIP_INTRO=1 in the process environment (the runtime sets it when - is held",
+      "   during the story pages that open a new game), the page controller runs its own finish F_8ECEA24 - what it does after",
+      "   the last page: releases every page, stops the GUI and video, clears +88 - and the prologue mode then loads the game */",
+      "__declspec(dllimport) unsigned long __stdcall GetEnvironmentVariableA(const char*,char*,unsigned long);",
+      "static int swr_skipintro(void){ char b[8]; return GetEnvironmentVariableA(\"SWR_SKIP_INTRO\",b,sizeof b)>0 && b[0]=='1'; }"
+     ]
+    ],
+    [
+     31627,
+     31627,
+     [
+      " if(swr_skipintro()){ c->x[0]=c->x[19]; c->x[30]=149746724; F_8ECEA24(c,149744164); if(UNLIKELY(c->pc!=149746724)) return; goto L_8ECF424; }"
+     ]
+    ]
+   ]
+  },
+  "code_141.c": {
+   "pristine": "4368ab030d480043dfde5c2a0acc4dc83a29e2899a204604dc987ec999e5725f",
+   "result": "1a1a2310cacfc4a81c12257a690d420d69874f103e99ed863f65e57ef0f0e7b2",
+   "hunks": [
+    [
+     38283,
+     38283,
+     [
+      "/* SWR skip_cutscenes: with SWR_SKIP_CUTSCENES=1 in the process environment (set from the .ini), every cutscene the game marks",
+      "   skippable counts as already seen, so + then - skips it the first time too (as on a second viewing). F_906E2A0 is the",
+      "   game's can-skip check; F_919D6E0 is its seen-before lookup. Cutscenes the game never lets you skip stay unskippable */",
+      "__declspec(dllimport) unsigned long __stdcall GetEnvironmentVariableA(const char*,char*,unsigned long);",
+      "static int swr_skipcut(void){ char b[8]; return GetEnvironmentVariableA(\"SWR_SKIP_CUTSCENES\",b,sizeof b)>0 && b[0]=='1'; }"
+     ]
+    ],
+    [
+     38320,
+     38321,
+     [
+      " if(((u32)c->x[0]!=0) || swr_skipcut()) goto L_906E330;"
+     ]
+    ]
+   ]
+  },
+  "code_148.c": {
+   "pristine": "39d599bb7082439bed01b005d2cf0a6cf95db4ace29283b43e39f55f72674195",
+   "result": "70823a43e102c62f4d15ea00df3581e7d2afb0c56d1d9016dbdc820aceba4a12",
+   "hunks": [
+    [
+     17278,
+     17278,
+     [
+      "/* SWR spawn view (see code_017.c F_821E588): the on-screen check below asks about the 16:9 part of the picture.",
+      "   [x19+276] is bAllowSpawnInFrustum */",
+      "extern void* swr_spawn_cpu;"
+     ]
+    ],
+    [
+     17683,
+     17683,
+     [
+      " swr_spawn_cpu=(void*)c;"
+     ]
+    ],
+    [
+     17685,
+     17685,
+     [
+      " swr_spawn_cpu=0;"
+     ]
+    ]
+   ]
+  },
+  "code_149.c": {
+   "pristine": "88ea157cacf801ec9d096059a5da9088ff1f9c16e14741da4622267790dc79fc",
+   "result": "40500380041120080ded155490c1046083148fec6daf64ed8c90f89aaf6e0cd7",
+   "hunks": [
+    [
+     33588,
+     33588,
+     [
+      "/* SWR spawn limit: see F_9158D78 */",
+      "__declspec(dllimport) unsigned long __stdcall GetEnvironmentVariableA(const char*,char*,unsigned long);",
+      "typedef struct { u64 key, t; i64 credit; u32 frame; u8 ok; } SwrSpawn;",
+      "static SwrSpawn swr_spawn[4096];",
+      "static int swr_spawn_ok(CPU* RESTRICT c, u64 comp, u32 id){",
+      "  static int off=-1; if(off<0){ char b[4]; off= GetEnvironmentVariableA(\"SWR_NO_SPAWN_LIMIT\",b,sizeof b)>0 && b[0]=='1'; }",
+      "  if(off) return 1;",
+      "  u8* const M=c->mem; const i64 tick=320000;   /* 1/60 s at 19.2 MHz */",
+      "  u64 key=comp*0x9E3779B97F4A7C15ull ^ id; u32 s=(u32)(key>>52)&4095;",
+      "  u64 now=c->rt->ticks(); u64 fa=RD64(164409344ull+2008); u32 frame= fa? RD32(fa) : 0;",
+      "  SwrSpawn* e=0; for(int i=0;i<16;i++){ SwrSpawn* q=&swr_spawn[(s+i)&4095]; if(q->key==key){ e=q; break; } if(!e && (!q->key || now-q->t>19200000ull)) e=q; }",
+      "  if(!e) return 1;",
+      "  if(e->key!=key){ e->key=key; e->t=now; e->credit=0; e->frame=frame; e->ok=1; return 1; }",
+      "  if(e->frame==frame) return e->ok;",
+      "  i64 cr=e->credit+(i64)(now-e->t); if(cr>tick) cr=tick;",
+      "  e->t=now; e->frame=frame;",
+      "  if(cr>=tick/2){ e->credit=cr-tick; e->ok=1; } else { e->credit=cr; e->ok=0; }",
+      "  return e->ok; }"
+     ]
+    ],
+    [
+     33601,
+     33601,
+     [
+      " if(!swr_spawn_ok(c,c->x[0],RD32(c->x[1]+24))) goto L_915900C;   /* SWR spawn limit: 60 a second per source */"
+     ]
+    ]
+   ]
+  },
+  "code_150.c": {
+   "pristine": "e653615f19899bde6a851c9f0f616f0993e957b3fb9894f4542bcf4aac79d464",
+   "result": "4dde22eb4d4c543e1dd36d411242081b0bcf72c8207566d337200bf2622c7bfd",
+   "hunks": [
+    [
+     10102,
+     10102,
+     [
+      "extern volatile unsigned swr_cheats;   /* SWR cheats (code_071.c): 8 = Samus's energy doesn't go down */",
+      "/* SWR cheats: is this life component Samus's? Found as the game finds her (F_8DF1788 on the game object, life at +448) */",
+      "static int swr_samus_life(u8* const M, u64 life){",
+      "  u64 g=RD64(RD64(164360192+136)), t= g? RD64(g+10680) : 0, p= t? RD64(t+16) : 0;",
+      "  return p && RD64(p+448)==life; }",
+      "/* SWR damage_taken (runtime/assists.c): percent of the damage Samus takes, 100 = the game's own */",
+      "SWR_EXPORT volatile int swr_damage_pct=100;"
+     ]
+    ],
+    [
+     10154,
+     10155,
+     [
+      " if(UNLIKELY(swr_damage_pct!=100) && swr_samus_life(M,c->x[20])) SETS(0,c->v[0].f[0]*(f32)swr_damage_pct*0.01f);   /* SWR damage_taken: Samus's hit scaled */",
+      " SETS(0,(UNLIKELY(swr_cheats&8u) && swr_samus_life(M,c->x[20]))? c->v[1].f[0] : c->v[1].f[0]-c->v[0].f[0]);   /* SWR cheats: Samus's energy doesn't go down */"
+     ]
+    ]
+   ]
+  },
+  "code_152.c": {
+   "pristine": "6c5f1074fc4e6dd25c25fc175ce5a1526d6898c22b988511f127184426c5abab",
+   "result": "e11a1f0ba0d348e6bc1a6b82eac958790f84f7f81801bc716aff8b9f6ddaedcb",
+   "hunks": [
+    [
+     8660,
+     8660,
+     [
+      "/* SWR 60 FPS cutscenes (see code_011.c F_815E420): the patch makes this check RET at once, leaving X0 (the object,",
+      "   non-zero) as the answer */",
+      "__declspec(dllimport) unsigned long __stdcall GetEnvironmentVariableA(const char*,char*,unsigned long);",
+      "static int swr_cut60b(void){ char b[8]; return GetEnvironmentVariableA(\"SWR_CUTSCENES_60FPS\",b,sizeof b)>0 && b[0]=='1'; }"
+     ]
+    ],
+    [
+     8664,
+     8664,
+     [
+      " if(swr_cut60b()){ c->pc=c->x[30]; return; }   /* SWR: RET, X0 unchanged */"
+     ]
+    ]
+   ]
+  },
+  "code_154.c": {
+   "pristine": "64bcbf7ee0b0fcc6b042888bad3ec0c4bbd32c8690832de1b41171cd8d2fbe8d",
+<<<<<<<
+   "result": "79d4088610aab6029cb70968cafce7f3fca797c4ffa70aa6949e640de9c13d78",
+   "hunks": [
+    [
+     1,
+     1,
+     [
+      "/* SWR GUI shape (A5): F_91E6404 sizes and places the minimap's own view from its GUI object's properties (object",
+      "   +0x78), not from the world transform (object +0x38) that the code_096.c patch maps; the view's position is set",
+      "   again later (not found). So that object is left out of the patch: the minimap keeps the game's own, stretched,",
+      "   layout and stays under its frame */",
+      "void swr_gs_exempt(u64 world); extern volatile int swr_gui_shape;",
+      "static void swr_mm_enter(CPU* RESTRICT c){",
+      "  u8* const M=c->mem; if(!swr_gui_shape) return; u64 p=RD64(c->x[0]+0x2C8); if(!p) return; u64 obj=RD64(p+0x10); if(obj) swr_gs_exempt(obj+0x38); }"
+     ]
+    ],
+    [
+     28144,
+     28144,
+     [
+      " swr_mm_enter(c);   /* SWR GUI shape (A5) */"
+=======
+   "result": "c4d65e61f513d146a61618eba4d8e971976231b020c5c028b0db3b25c8fdd35b",
+   "hunks": [
+    [
+     28255,
+     28255,
+     [
+      "/* SWR hud_mode (runtime/assists.c): F_91E6558 is the HUD's per-frame update. It reads the HUD's force-visibility state",
+      "   (+1184; 0 = the game decides, 1 or 3 = shown, other values = hidden) and fades the HUD in or out (F_91E6E50) when the",
+      "   result changes. Hidden (1) makes that state read as hidden, so the HUD fades out as in a cutscene. Dialogue, item",
+      "   messages, the map and the menus are other screens and stay. 0 = the game's own HUD */",
+      "SWR_EXPORT volatile int swr_hud_mode;",
+      "static int swr_hud_prev;   /* the mode this update saw last */"
+     ]
+    ],
+    [
+     28336,
+     28337,
+     [
+      " { int m_=swr_hud_mode, back_= swr_hud_prev==1 && m_!=1; swr_hud_prev=m_;   /* SWR hud_mode: Hidden reads as the forced-hidden state; */",
+      "   c->x[8]=(u64)(UNLIKELY(m_==1)? 2u : UNLIKELY(back_)? 1u : RD32((c->x[19]+1184))); }   /* back to Normal reads as shown once */"
+     ]
+    ],
+    [
+     28423,
+     28424,
+     [
+      " c->x[20]=(u64)((u32)(UNLIKELY(swr_hud_mode==1)? 0 : 1));   /* SWR hud_mode: Hidden never shows the HUD */"
+     ]
+    ],
+    [
+     28487,
+     28487,
+     [
+      " if(UNLIKELY(swr_hud_mode==1)) c->x[0]=1;   /* SWR hud_mode: Hidden turns the minimap off, as Game.EnableMinimap(false) does */"
+>>>>>>>
+     ]
+    ],
+    [
+     30096,
+     30096,
+     [
+      "extern volatile unsigned swr_cheats;   /* SWR cheats (code_071.c): 1 infinite missiles, 2 infinite power bombs, 8 infinite HP */"
+     ]
+    ],
+    [
+     30305,
+     30306,
+     [
+      " if(swr_cheats&1u){ WR8(c->x[0],0xAA); WR8(c->x[0]+1,0); }   /* SWR cheats: the HUD missile counter shows the infinity sign (U+00AA, which svc_fs.c maps to it) */",
+      " else { c->x[30]=152992768; F_923E640(c,153347648); if(UNLIKELY(c->pc!=152992768)) return; }"
+     ]
+    ],
+    [
+     31902,
+     31903,
+     [
+      " if(swr_cheats&8u){ WR8(c->x[0],0xAA); WR8(c->x[0]+1,0); }   /* SWR cheats: the HUD energy number shows the infinity sign (U+00AA, which svc_fs.c maps to it) */",
+      " else { c->x[30]=152996952; F_923E640(c,153347648); if(UNLIKELY(c->pc!=152996952)) return; }"
+     ]
+    ],
+    [
+     32724,
+     32725,
+     [
+      " if(swr_cheats&2u){ WR8(c->x[0],0xAA); WR8(c->x[0]+1,0); }   /* SWR cheats: the HUD power-bomb counter shows the infinity sign (U+00AA, which svc_fs.c maps to it) */",
+      " else { c->x[30]=152999336; F_923E640(c,153347648); if(UNLIKELY(c->pc!=152999336)) return; }"
+     ]
+    ],
+    [
+     33966,
+     33967,
+     [
+      " if(swr_cheats&8u){ WR8(c->x[0],0xAA); WR8(c->x[0]+1,0); }   /* SWR cheats: the HUD energy number (while it counts) shows the infinity sign (U+00AA, which svc_fs.c maps to it) */",
+      " else { c->x[30]=153002772; F_923E640(c,153347648); if(UNLIKELY(c->pc!=153002772)) return; }"
+     ]
+    ],
+    [
+     34077,
+     34077,
+     [
+      " if(c->x[0]==0) goto L_91EA4E0;   /* SWR #73: no HUD energy-tank entry there (energy above the tanks walked past the list) */"
+     ]
+    ],
+    [
+     34103,
+     34103,
+     [
+      " if(c->x[8]==0) goto L_91EA4E0;   /* SWR #73: empty OnEnergyRecover slot: skip the call instead of jumping to 0 */"
+     ]
+    ]
+   ]
+  },
+  "code_217.c": {
+   "pristine": "b7f14f2fd6442b334665e1044ff5ce4fc3fce45a6b05e7d13e41e034a01f285f",
+   "result": "2afb34829d6461b8eabdf04134b107d1079bdcdc05948975bde4b60377f14ac0",
+   "hunks": [
+    [
+     37980,
+     37980,
+     [
+      "/* SWR native zlib: nn::util DecompressZlib's worker (this function: inflateInit2 with the work-buffer allocator,",
+      "   inflate(Z_FINISH), inflateEnd; true iff Z_STREAM_END) runs through the PC's zlib1.dll (zlib 1.3.1), next to",
+      "   the game, instead of the recompiled ARM zlib. Measured: 68% of the main thread's CPU during the first load",
+      "   was this inflate. Output bytes are identical for valid streams; anything unusual falls back to the original",
+      "   code below. SWR_NATIVE_ZLIB=0 disables it; SWR_ZLIB_VERIFY=1 runs both on every call and compares. */",
+      "#include <stdio.h>",
+      "typedef struct { const unsigned char* next_in; unsigned int avail_in; unsigned long total_in; unsigned char* next_out; unsigned int avail_out;",
+      "  unsigned long total_out; const char* msg; void* state; void* zalloc; void* zfree; void* opaque; int data_type; unsigned long adler; unsigned long reserved; } swr_zs;",
+      "__declspec(dllimport) void* __stdcall LoadLibraryA(const char*);",
+      "__declspec(dllimport) void* __stdcall GetProcAddress(void*, const char*);",
+      "__declspec(dllimport) unsigned long __stdcall GetEnvironmentVariableA(const char*, char*, unsigned long);",
+      "extern void* malloc(size_t); extern void free(void*);",
+      "static int (*swr_zi2)(swr_zs*, int, const char*, int); static int (*swr_zinf)(swr_zs*, int); static int (*swr_zend)(swr_zs*); static const char* (*swr_zver)(void);",
+      "static int swr_zmode = -1;   /* 0 off, 1 native, 2 verify */",
+      "static volatile int swr_zbypass;   /* verify mode only (a plain static: __thread would make the DLL need libwinpthread-1.dll) */",
+      "static unsigned long long swr_zcalls, swr_zbad, swr_zbytes;",
+      "static int swr_zlib_init(void){ char b[8];",
+      "  if(GetEnvironmentVariableA(\"SWR_NATIVE_ZLIB\", b, sizeof b) > 0 && b[0] == '0') return 0;",
+      "  void* h = LoadLibraryA(\"zlib1.dll\"); if(!h){ fprintf(stderr, \"zlib: zlib1.dll not found next to the game, using the recompiled inflate\\n\"); return 0; }",
+      "  *(void**)&swr_zi2 = GetProcAddress(h, \"inflateInit2_\"); *(void**)&swr_zinf = GetProcAddress(h, \"inflate\");",
+      "  *(void**)&swr_zend = GetProcAddress(h, \"inflateEnd\"); *(void**)&swr_zver = GetProcAddress(h, \"zlibVersion\");",
+      "  if(!swr_zi2 || !swr_zinf || !swr_zend || !swr_zver) return 0;",
+      "  int verify = GetEnvironmentVariableA(\"SWR_ZLIB_VERIFY\", b, sizeof b) > 0 && b[0] == '1';",
+      "  fprintf(stderr, \"zlib: native inflate active (zlib %s)%s\\n\", swr_zver(), verify ? \", verifying every call against the recompiled one\" : \"\"); fflush(stderr);",
+      "  return verify ? 2 : 1; }",
+      "/* 1 = handled (result in *res, bytes written in *n), 0 = let the original code do it */",
+      "static int swr_zrun(CPU* c, unsigned char* out, int* res, unsigned* n){ u8* const M = c->mem; swr_zs s; memset(&s, 0, sizeof s);",
+      "  s.next_in = M + c->x[2]; s.avail_in = (unsigned)c->x[3]; s.next_out = out; s.avail_out = (unsigned)c->x[1];",
+      "  if(swr_zi2(&s, (int)(unsigned)c->x[6], swr_zver(), (int)sizeof s) != 0) return 0;",
+      "  int r = swr_zinf(&s, 4); swr_zend(&s); *n = (unsigned)s.total_out;",
+      "  if(r == 1){ *res = 1; return 1; }",
+      "  if(r <= -2 || r == 2){ *res = 0; return 1; }   /* the original returns false for these */",
+      "  return 0; }                                      /* Z_OK / Z_STREAM_ERROR: the original aborts; keep that path */",
+      "static int swr_zlib(CPU* c){",
+      "  if(swr_zmode < 0) swr_zmode = swr_zlib_init();",
+      "  if(!swr_zmode || swr_zbypass) return 0;",
+      "  u8* const M = c->mem; int res = 0; unsigned n = 0;",
+      "  if(swr_zmode == 1){ if(!swr_zrun(c, M + c->x[0], &res, &n)) return 0; c->x[0] = (u64)res; return 1; }",
+      "  unsigned cap = (unsigned)c->x[1]; unsigned char* tmp = malloc(cap ? cap : 1); if(!tmp) return 0;",
+      "  u64 dst = c->x[0]; int nok = swr_zrun(c, tmp, &res, &n);",
+      "  swr_zbypass = 1; F_7B47C0E0(c, 2068300000); swr_zbypass = 0;   /* the original, into the real buffer */",
+      "  int g = (int)(c->x[0] & 1); swr_zcalls++; swr_zbytes += n;",
+      "  int bad = !nok || res != g || (res && memcmp(M + dst, tmp, n) != 0);",
+      "  if(bad){ swr_zbad++; if(swr_zbad <= 20) fprintf(stderr, \"zlib verify: MISMATCH on call %llu (native handled %d result %d, original %d, %u bytes)\\n\", swr_zcalls, nok, res, g, n); }",
+      "  if(swr_zcalls % 500 == 0 || bad) { fprintf(stderr, \"zlib verify: %llu calls, %llu MB, %llu mismatches\\n\", swr_zcalls, swr_zbytes >> 20, swr_zbad); fflush(stderr); }",
+      "  free(tmp); return 1; }"
+     ]
+    ],
+    [
+     37983,
+     37983,
+     [
+      " if(swr_zlib(c)){ c->pc=c->x[30]; return; }   /* SWR native zlib */"
+     ]
+    ]
+   ]
+  },
+  "code_230.c": {
+   "pristine": "009772afa0fdc365195c816f610461610eb49b46776601b35278a0f2eb56eea8",
+   "result": "6c4917799b1cc731432e88acc7a8f35b5b667e826c413015d1633f06cd7e8480",
+   "hunks": [
+    [
+     33540,
+     33542,
+     [
+      "SWR_FN(F_7B600D78)"
+     ]
+    ]
+   ]
+  }
+ }
+}
