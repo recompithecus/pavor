@@ -607,6 +607,10 @@ static std::vector<Opt> build_options() {
       "How much energy Samus loses when she is hit.");
     // Audio
     I("volume", "Audio", "Audio", "Master volume", LIVE_YES, "100", 0, 200, 5, "");
+    I("music_volume", "Audio", "Audio", "Music", LIVE_YES, "100", 0, 100, 5, "Area, boss and title music and cutscene scores. Off: no music; sound effects, ambience and voices keep their level.");
+    I("fanfare_volume", "Audio", "Audio", "Fanfares", LIVE_YES, "100", 0, 100, 5, "The short jingles when you find an item or an upgrade.");
+    I("ambience_volume", "Audio", "Audio", "Ambience", LIVE_YES, "100", 0, 100, 5, "Room sounds: wind, machines, water, creatures in the background.");
+    I("effects_volume", "Audio", "Audio", "Effects and voices", LIVE_YES, "100", 0, 100, 5, "Everything else: Samus, weapons, enemies, voices and menu sounds.");
     B("audio_surround_downmix", "Performance", "Audio", "Mix all six surround channels into stereo", LIVE_YES, "0", "");
     // Controls
     B("mouse_aim", "Input", "Controls", "Mouse free aim", LIVE_YES, "1",
@@ -617,8 +621,8 @@ static std::vector<Opt> build_options() {
     C("button_icons", "Input", "Controls", "Button icons", LIVE_RESTART, "auto",
       {{"auto", "Automatic"}, {"switch", "Switch (original)"}, {"xbox", "Xbox"}, {"ps4", "PlayStation 4"}, {"ps5", "PlayStation 5"}},
       "Automatic: from the controller connected when the game starts. Xbox controllers and the Steam Deck get Xbox icons, DualShock 4 PS4 icons, DualSense PS5 icons, Switch controllers the originals.");
-    C("audio_channels", "Audio", "Audio", "Speakers", LIVE_RESTART, "stereo", {{"stereo", "Stereo"}, {"5.1", "5.1 surround"}},
-      "5.1: the game's own surround mix (front, centre, subwoofer, rear) goes to your 5.1 speakers or receiver. On stereo speakers Windows mixes it down.");
+    C("audio_channels", "Audio", "Audio", "Speakers", LIVE_RESTART, "stereo", {{"stereo", "Stereo"}, {"mono", "Mono"}, {"5.1", "5.1 surround"}},
+      "Mono: both sides play the whole mix, for one ear or one speaker. 5.1: the game's own surround mix (front, centre, subwoofer, rear) goes to your 5.1 speakers or receiver. On stereo speakers Windows mixes it down.");
     C("menu_buttons", "Input", "Controls", "Confirm / back in menus", LIVE_YES, "game", {{"game", "As in the game (A right, B bottom)"}, {"swap", "Swapped (confirm on the bottom button)"}},
       "Swapped: in the game's menus (pause, map, options, dialogs, title) A and B change places, so the bottom button confirms like on Xbox and PlayStation. Gameplay buttons stay the same.");
     C("controller_api", "Input", "Controls", "Controller support", LIVE_RESTART, "auto", {{"auto", "Automatic"}, {"sdl", "SDL2"}, {"xinput", "XInput"}},
