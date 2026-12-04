@@ -92,10 +92,13 @@ vec3 cas(vec3 c, vec3 n, vec3 s, vec3 e, vec3 w, float k) {
 // SWR picture rows (hdr_pic_spv.h: this file built with SWR_PICTURE defined; without it, the pass as it was), a copy
 // of the runtime's PIC_GLSL (gpu_gl.c), which explains them; pc.pf..pd = its vec4 pic:
 // p.x colour filter: 0 off, 1 protanopia, 2 deuteranopia, 3 tritanopia (daltonize)
+// p.y brightness (power curve exponent - 1); p.z contrast (S-curve exponent - 1)
 vec3 pic_lin(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c)); }
 vec3 pic_enc(vec3 c) { return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c)); }
 vec3 picture(vec3 c, vec4 p) {
     c = clamp(c, 0.0, 1.0);
+    if (p.y != 0.0) c = pow(c, vec3(p.y + 1.0));
+    if (p.z != 0.0) c = mix(0.5 * pow(2.0 * c, vec3(p.z + 1.0)), 1.0 - 0.5 * pow(2.0 - 2.0 * c, vec3(p.z + 1.0)), step(vec3(0.5), c));
     if (p.x > 0.5) {
         vec3 l = pic_lin(c);
         mat3 m = p.x < 1.5 ? mat3(0.152286, 1.052583, -0.204868, 0.114503, 0.786281, 0.099216, -0.003882, -0.048116, 1.051998)
