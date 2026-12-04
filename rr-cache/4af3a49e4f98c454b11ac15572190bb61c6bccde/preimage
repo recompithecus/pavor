@@ -1,0 +1,1415 @@
+/* SwitchRecomp - Copyright 2026 MZ Labs
+   Licensed under the Apache License 2.0. See LICENSE.txt and NOTICE.txt;
+   any copy or derived work must keep the credit to SwitchRecomp by MZ Labs. */
+#define _GNU_SOURCE
+/* startup: load GAME_code.dll/.so, set up memory + services + main thread, then run the frontend
+   loop (window, input, vsync). */
+#include "rt.h"
+#include <sys/stat.h>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#include <dlfcn.h>
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <execinfo.h>
+#include <sys/prctl.h>
+#endif
+#else
+#include <windows.h>
+#endif
+
+const SwrModule* g_mod;
+GuestFn* g_disp;
+GuestFn swr_interp_entry;
+char g_datadir[1024], g_exename[256], g_exedir[1024];
+volatile int g_quit;
+int g_frames;
+int g_opt_video_async_retire=0,g_opt_video_avx2=0,g_opt_video_block_copy=0;
+int g_present_pacing_candidate;
+int g_opt_audio_surround_downmix=0;
+/* FPS counter ([Graphics] show_fps): a seven-segment "123 FPS" in the top-left corner as plain rectangles, so every
+   build and renderer can draw it with clears (gpu_gl.c window pass, snxvk hdr.c present pass). Counted from presents,
+   i.e. the frames that reach the screen, over half a second. Each rect: x, y (top-left origin), w, h, 0 back / 1 text */
+int g_opt_show_fps=0;
+/* Hold - to skip ([Gameplay] skip_cutscenes): while a cutscene the game marks skippable plays, holding - for 0.7 s
+   presses + then - for the player (the game's own skip: + shows its prompt, - confirms; the DLL patch in code_141.c
+   lets it work the first time). The prompt (gpu_gl.c skip_prompt_draw) shows "Hold (-) to skip" meanwhile.
+   Dread v2.1.0 layout: cutscene manager = [[GOT 0x9CBF0F0]], its player at +88; on the player +116 = skippable,
+   +1200 = state (2 playing, 6 skipping) - read the way the game's can-skip check F_906E2A0 reads them.
+   skip_cutscenes=2: the same skip runs by itself as soon as a skippable cutscene or the story pages play */
+int g_opt_skip_cut=0;
+volatile int g_skip_prompt;            /* a skippable cutscene is playing */
+volatile float g_skip_hold;            /* 0..1 while - is held, 1 while the skip is sent */
+static int guest_readable(u64 a, u64 n){ if(!a || a>=AS_SIZE || n>AS_SIZE-a) return 0; MemBlock b; mem_query(a,&b);
+  return (b.perm&PERM_R) && a>=b.addr && a-b.addr+n<=b.size; }
+/* 1 = a skippable cutscene plays, 2 = story pages (the new-game intro): their page controller is [[GOT 0x9D30938]],
+   +89 enabled and +88 showing; the DLL patch in code_127.c runs its own finish F_8ECEA24 on SWR_SKIP_INTRO=1 */
+int cutscene_skippable_now(void){
+  static int force=-1; if(force<0) force=getenv("SWR_TEST_SKIP_PROMPT")!=NULL;   /* test: show the prompt at any time */
+  if(force) return 1;
+  if(!g_opt_skip_cut) return 0;
+  { u64 slot=0x9D30938; if(guest_readable(slot,8)){ u64 p=gr64(slot); if(guest_readable(p,8)){ u64 o=gr64(p);
+        if(guest_readable(o,90) && GP(o)[89] && GP(o)[88]) return 2; } } }
+  u64 slot=0x9CBF0F0; if(!guest_readable(slot,8)) return 0;
+  u64 p=gr64(slot); if(!guest_readable(p,8)) return 0;
+  u64 mgr=gr64(p); if(!guest_readable(mgr+88,8)) return 0;
+  u64 pl=gr64(mgr+88); if(!guest_readable(pl,1204)) return 0;
+  return GP(pl)[116] && gr32(pl+1200)==2;
+}
+static void env_switch(const char* name, int on);
+u64 skip_hold_filter(u64 b){   /* Switch button bits: 10 = +, 11 = - */
+  static u64 held_since, seq, tap; static int done, intro_req;
+  const u64 PLUS=1ull<<10, MINUS=1ull<<11, HOLD=700000000ull;
+  u64 now=plat_ns(); int can=cutscene_skippable_now(); g_skip_prompt=can;
+  { static int pc=-1, pm; int m=(b&MINUS)!=0; if(can!=pc || m!=pm){ if(g_opt_skip_cut) LOG("cutscene: skippable %d, - %s\n",can,m? "down" : "up"); pc=can; pm=m; } }
+  if(intro_req && can!=2){ intro_req=0; env_switch("SWR_SKIP_INTRO",0); }   /* the pages closed: request done */
+  if(g_opt_skip_cut==2 && can && !seq && !intro_req){   /* skip by itself: what a held - does, tried again after 1.5 s */
+    static u64 last; if(!last || now-last>1500000000ull){ last=now;
+      if(can==2){ intro_req=1; env_switch("SWR_SKIP_INTRO",1); LOG("cutscene: the story pages skip by themselves\n"); }
+      else { seq=now; LOG("cutscene: skips by itself\n"); } } }
+  if(seq){ u64 el=now-seq; b&=~(PLUS|MINUS);   /* + for 120 ms, nothing, then - for 120 ms */
+    if(el<120000000ull) b|=PLUS; else if(el>=240000000ull && el<360000000ull) b|=MINUS; else if(el>=480000000ull){ seq=0; done=1; }
+    g_skip_hold=1; return b; }
+  if(tap){ if(now-tap<120000000ull) b|=MINUS; else tap=0; }   /* a short press, handed on after its release */
+  if(!(b&MINUS) || tap){ if(held_since && now-held_since<300000000ull && !(b&MINUS)) tap=now;
+    held_since=0; if(!(b&MINUS)) done=0; g_skip_hold=0; return b; }
+  if(!can || done){ held_since=0; g_skip_hold=0; return b; }
+  b&=~MINUS; if(!held_since) held_since=now;
+  float f=(float)(now-held_since)/(float)HOLD; g_skip_hold=f>1? 1 : f;
+  if(now-held_since>=HOLD){ held_since=0;
+    if(can==2){ intro_req=1; done=1; env_switch("SWR_SKIP_INTRO",1); LOG("cutscene: hold - to skip the story pages\n"); }
+    else { seq=now; LOG("cutscene: hold - to skip\n"); } }
+  return b;
+}
+int fps_overlay_rects(int W,int H,int (*r)[5],int max){
+  static u64 t0;static u32 frames;static int fps=-1;
+  if(!g_opt_show_fps){t0=0;frames=0;fps=-1;return 0;}
+  u64 now=plat_ns();if(!t0)t0=now;else frames++;
+  if(now-t0>=500000000ull){fps=(int)(((u64)frames*2000000000ull/(now-t0)+1)/2);t0=now;frames=0;}
+  static const u8 digit[10]={0x3F,0x06,0x5B,0x4F,0x66,0x6D,0x7D,0x07,0x7F,0x6F};
+  u8 glyph[8];int ng=0;
+  if(fps<0)glyph[ng++]=0x40;
+  else{char t[8];int k=snprintf(t,sizeof t,"%d",fps>999?999:fps);for(int i=0;i<k;i++)glyph[ng++]=digit[t[i]-'0'];}
+  glyph[ng++]=0;glyph[ng++]=0x71;glyph[ng++]=0x73;glyph[ng++]=0x6D;   /* space F P S */
+  float s=(float)H/1080.f;if(s<0.5f)s=0.5f;(void)W;
+  int dh=(int)(26*s+0.5f),dw=(int)(14*s+0.5f),t=(int)(3*s+0.5f),gap=(int)(6*s+0.5f),pad=(int)(8*s+0.5f),x0=(int)(16*s+0.5f),y0=x0;
+  if(t<2)t=2;
+  int n=0,total=ng*dw+(ng-1)*gap;
+  if(n<max){r[n][0]=x0-pad;r[n][1]=y0-pad;r[n][2]=total+2*pad;r[n][3]=dh+2*pad;r[n][4]=0;n++;}
+  int half=dh/2;
+  for(int i=0;i<ng;i++){int x=x0+i*(dw+gap),y=y0;
+    const int seg[7][4]={{x,y,dw,t},{x+dw-t,y,t,half+t/2},{x+dw-t,y+half-t/2,t,dh-half+t/2},{x,y+dh-t,dw,t},{x,y+half-t/2,t,dh-half+t/2},{x,y,t,half+t/2},{x,y+half-t/2,dw,t}};
+    for(int k=0;k<7&&n<max;k++)if(glyph[i]>>k&1){r[n][0]=seg[k][0];r[n][1]=seg[k][1];r[n][2]=seg[k][2];r[n][3]=seg[k][3];r[n][4]=1;n++;}}
+  return n;
+}
+int g_opt_audio_eos_sample_count=1;   /* always on (cinematic clock ~2x and cut music without it); SWR_AUDIO_OLD_EOS=1 = off, tests only */
+char g_opt_pad_map[128]="";   /* physical-position button remapping, empty = identity */
+char g_opt_kb_map[256]="";    /* keyboard keys per game button (backend_win32.c keymap), empty = default */
+int g_opt_ctrl_api=0, g_opt_ctrl_index=0, g_opt_deadzone=7000;
+char g_opt_button_icons[16]="auto";
+int g_opt_mouse_aim=1, g_opt_mouse_sens=100, g_opt_mouse_toggle=0;   /* [Input] mouse free aim (backend_win32.c / backend_x11.c mouse_apply) */
+char g_opt_mouse_buttons[64]="y,l,r,-,-";   /* left, right, middle, back, forward -> Switch buttons */   /* [Input] button_icons: auto, switch, xbox, ps4, ps5 (svc_fs.c romfs_apply_mods) */   /* [Input]: api 0 auto, 1 SDL2, 2 XInput */
+int g_opt_diag=0;
+int g_opt_docked=0, g_opt_lang=1, g_opt_res=1, g_opt_fps=1, g_opt_vsync=0, g_opt_drs=0;
+#ifdef _WIN32
+#define MEDIA_TURNS 1
+#else   /* Steam Deck: a held turn made 1 of 16 reloads freeze for 2 s; the freeze it guarded against is the fixed condvar order */
+#define MEDIA_TURNS 0
+#endif
+int g_opt_media_turns=MEDIA_TURNS;   /* serialize_media_threads, read by kernel.c core0_member */
+int g_opt_ao=0;           /* ambient_occlusion 0..100, read by gpu_gl.c / snxvk dlss.c (XeGTAO) */
+int g_opt_taa=0;          /* taa, read by gpu_gl.c (restart: it changes the vertex shaders) */
+int g_opt_fast_load=0;     /* fast_loading, read by kernel.c SleepThread */
+int g_opt_sleep_waits=1;   /* sleep_waits, read by glq.c */
+static int aspect_given;   /* ini aspect= seen: ultrawide= no longer applies */
+int g_opt_hdr=0, g_opt_hdr_paper=200, g_opt_hdr_peak=0;   /* HDR output (native Vulkan): on, SDR white in nits, peak (0 = the display's) */
+int g_opt_aniso=0;         /* anisotropy: 0 = the game's, else at least that much (gpu_gl.c samplers, native Vulkan) */
+int g_opt_tex_threads=0;   /* texture_threads, read by gpu_gl.c pf_run: 0 auto, 1 off */
+int g_opt_ff=0, g_opt_ff_speed=3;   /* fast_forward (Tab / L3+R3 toggles a faster game clock), fast_forward_speed */
+int g_opt_ff_hold=0, g_opt_game_speed=100;   /* fast_forward_hold (turbo only while held), game_speed (slow motion, percent) */
+int g_opt_volume=100;      /* [Audio] volume: master output level in percent (audio.c), live */
+float g_opt_resf=1.0f; int g_opt_shadows=1; int g_opt_shadow_res=1; int g_opt_bloom_hq=0; int g_opt_game_fxaa=0; int g_opt_cmp_low=1; int g_opt_resdyn=0; int g_opt_prof=0; float g_opt_resmin=0.6f;
+static char g_hints_path[1200];
+
+/* ============================================================ exports for the generated code */
+static PMutex g_hint_lock; static u64* g_hints; static int g_nhints, g_caphints, g_hints_dirty;
+
+static void rt_note_hint(u64 pc){
+  pm_lock(&g_hint_lock);
+  for(int i=g_nhints-1;i>=0 && i>=g_nhints-64;i--) if(g_hints[i]==pc){ pm_unlock(&g_hint_lock); return; }
+  int found=0; for(int i=0;i<g_nhints;i++) if(g_hints[i]==pc){ found=1; break; }
+  if(!found){ if(g_nhints==g_caphints){ g_caphints=g_caphints?g_caphints*2:256; g_hints=realloc(g_hints,8*g_caphints); } g_hints[g_nhints++]=pc; g_hints_dirty=1;
+    LOGV("interpreter: entering %llx (not recompiled)\n",(unsigned long long)pc); }
+  pm_unlock(&g_hint_lock); }
+
+void save_hints(void){
+  if(!g_hints_dirty) return; FILE* f=fopen(g_hints_path,"w"); if(!f) return;
+  pm_lock(&g_hint_lock); for(int i=0;i<g_nhints;i++) fprintf(f,"%llx\n",(unsigned long long)g_hints[i]); g_hints_dirty=0; pm_unlock(&g_hint_lock); fclose(f); }
+
+static void load_hints(void){ FILE* f=fopen(g_hints_path,"r"); if(!f) return; char ln[64]; while(fgets(ln,sizeof ln,f)){ u64 v=strtoull(ln,NULL,16); if(v){ if(g_nhints==g_caphints){ g_caphints=g_caphints?g_caphints*2:256; g_hints=realloc(g_hints,8*g_caphints);} g_hints[g_nhints++]=v; } } fclose(f); }
+
+void kernel_dump_regs(CPU* c);
+
+static void rt_undef(CPU* c, u64 pc, u32 w){
+  WARN("\nUnsupported instruction %08x at %llx\n",w,(unsigned long long)pc); c->pc=pc; kernel_dump_regs(c);
+  save_hints(); fatal("Unsupported instruction %08x at %llx",w,(unsigned long long)pc); }
+
+static void rt_brk(CPU* c, u64 pc, u32 imm){ WARN("\nBRK #%u at %llx\n",imm,(unsigned long long)pc); c->pc=pc; kernel_dump_regs(c); save_hints(); fatal("The game executed BRK at %llx",(unsigned long long)pc); }
+static u64 g_t0;
+
+u64 g_t0_ns(void){ return g_t0; }
+/* guest clock. Normally == real time. In smooth recording mode (F7) it runs slower than real time so that
+   every frame spans ~1/recording_fps of guest time, which gives a steady video even when the PC can't keep up.
+   It never stops, so guest timeouts still fire. vsync follows it too. */
+volatile int g_vt_on, g_rec_active; int g_opt_rec_smooth=1, g_opt_rec_fps=60;
+static PMutex g_vt_m; static int g_vt_mi;
+static u64 g_vt_ar, g_vt_av, g_vt_lastfr; static double g_vt_s=1.0, g_vt_fr=0;   /* anchor + rate */
+static volatile u64 g_vt_max;
+
+static u64 guest_ns_raw(u64 r){ return g_vt_av+(u64)((double)(r-g_vt_ar)*g_vt_s); }
+
+/* Fast forward: while active the guest clock runs g_ff_s times faster than real time (elevator and other
+   rides are fixed-length animations driven by the game's measured delta time). Kept as an accumulated
+   offset so the clock never steps back when it is switched on or off. Unused until switched on.
+   Slow motion (game_speed below 100) is the same clock at g_ff_s below 1: the offset then goes negative, and the clock
+   still only moves forward. The audio renderer's 5 ms event runs on real time (svc_core.c audio_clock), so the sound
+   keeps its pitch at every speed. */
+static volatile int g_ff_used; static double g_ff_s=1.0; static u64 g_ff_r0; static i64 g_ff_off; static PMutex g_ff_m;
+static i64 ff_off(u64 r){ return g_ff_s!=1.0? g_ff_off+(i64)((double)(r-g_ff_r0)*(g_ff_s-1.0)) : g_ff_off; }
+static void ff_set(double s){ static int mi; if(!mi){ pm_init(&g_ff_m); mi=1; } u64 r=plat_ns()-g_t0;
+  pm_lock(&g_ff_m); g_ff_off=ff_off(r); g_ff_r0=r; g_ff_s=s; g_ff_used=1; pm_unlock(&g_ff_m); }
+volatile int g_ff_presses;   /* Tab presses (backend) */
+volatile int g_ff_key_held;   /* Tab is down (backend): fast_forward_hold */
+static void ff_poll(void){ static double cur=1.0; static int on, seen, pad_prev; double want=1.0;
+  extern int g_opt_ff, g_opt_ff_speed, g_opt_ff_hold, g_opt_game_speed;
+  if(g_opt_ff){   /* Tab, or both stick clicks (L3+R3) on a controller, toggles it; with fast_forward_hold only while held */
+    int pad= (g_pad.buttons&0x30)==0x30;
+    if(g_opt_ff_hold){ on= pad || g_ff_key_held; seen=g_ff_presses; }
+    else { if(pad && !pad_prev) on=!on; if(g_ff_presses!=seen){ seen=g_ff_presses; on=!on; } }
+    pad_prev=pad; }
+  else on=0;
+  if(on) want= g_opt_ff_speed>=2? (double)g_opt_ff_speed : 3.0;
+  else if(g_opt_game_speed>=50 && g_opt_game_speed<100) want=g_opt_game_speed/100.0;   /* slow motion */
+  const char* e=getenv("SWR_FF"); if(e && *e && atof(e)>1.0) want=atof(e);   /* test hook (SWR_TEST_SETENV) */
+  if(want!=cur){ cur=want; ff_set(want); LOG("%s: game clock x%.2f\n",want<1.0? "slow motion" : "fast forward",want);
+    { extern void backend_ff_status(int,int); backend_ff_status(want>1.0,(int)want); } } }
+
+u64 guest_ns(void){
+  u64 r=plat_ns()-g_t0, v;
+  if(!g_vt_mi){ v=r; if(g_ff_used){ pm_lock(&g_ff_m); v=r+(u64)ff_off(r); pm_unlock(&g_ff_m); } } else { pm_lock(&g_vt_m); v=guest_ns_raw(r); pm_unlock(&g_vt_m); }
+  u64 m=__atomic_load_n(&g_vt_max,__ATOMIC_RELAXED);
+  while(v>m){ if(__atomic_compare_exchange_n(&g_vt_max,&m,v,0,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) return v; }
+  return m; }
+
+static void vt_rebase(u64 r, double s){ g_vt_av=guest_ns_raw(r); g_vt_ar=r; g_vt_s=s; }
+
+static void vt_frame(void){
+  if(!g_vt_mi) return;
+  u64 r=plat_ns()-g_t0; pm_lock(&g_vt_m);
+  /* cost per frame = GPU thread busy time. don't use full frame time, the game's own waits
+     would feed back and slow the clock further */
+  { extern u64 gpu_busy_ns(void); u64 b=gpu_busy_ns(); static u64 lb;
+    if(g_vt_lastfr){ double d=(double)(b-lb); if(d>2e9) d=2e9;
+      /* attack fast, release slow */
+      if(g_vt_fr<=0 || d>g_vt_fr) g_vt_fr=d; else g_vt_fr=g_vt_fr*0.92+d*0.08; } lb=b; }
+  g_vt_lastfr=r;
+  double s=1.0; if(g_vt_on && g_vt_fr>0){ s=(1e9/(double)g_opt_rec_fps)/(g_vt_fr*1.25); if(s>1) s=1; if(s<0.02) s=0.02; }
+  { static double fs=-1; if(fs<0){ const char* e=getenv("SWR_VT_SCALE"); fs= e? atof(e) : 0; } if(g_vt_on && fs>0) s=fs; }   /* test hook: force the clock rate */
+  vt_rebase(r,s); pm_unlock(&g_vt_m); }
+
+void vt_set(int on){
+  if(!g_vt_mi){ pm_init(&g_vt_m); u64 r=plat_ns()-g_t0; g_vt_ar=r; g_vt_av=r; g_vt_s=1.0; g_vt_mi=1; }
+  pm_lock(&g_vt_m); vt_rebase(plat_ns()-g_t0,1.0); g_vt_fr=0; g_vt_lastfr=0; pm_unlock(&g_vt_m);
+  g_vt_on= on && g_opt_rec_smooth; }
+
+/* vsync ticks on guest time */
+static void vsync_tick_vt(void){
+  static u64 next; if(!g_vt_on){ next=0; vi_vsync_tick(); return; }
+  u64 v=guest_ns(); if(!next) next=v;
+  if(v>=next){ vi_vsync_tick(); next+=16666667ull; if(v>next+50000000ull) next=v; } }
+
+u64 g_t0_ticks;   /* tick-domain counterpart of g_t0, taken right after it */
+/* Hottest callee (every guest CNTVCT read and svcGetSystemTick). Normal play: one QPC read and one
+   multiply-shift, instead of guest_ns() (double divide + a CAS on a global every thread contends on,
+   which the game's busy-wait frame limiter hammers) and a second double multiply. Same epoch, same
+   19.2 MHz rate, same truncation. The F7 smooth-recording clock (g_vt_mi) keeps the old path. */
+static u64 rt_ticks(void){
+  u64 value= LIKELY(!g_vt_mi && !g_ff_used)? plat_ticks_raw()-g_t0_ticks : (u64)((double)guest_ns()*0.0192);
+  /* Observation only: layout resolved from F_8085CB8 in this game's C.
+     No clock changes or sleeps; validate mapped storage before reading. */
+  {static int checked;static FILE*f;static int frame=-1;static u64 polls;
+   if(!checked){checked=1;const char*p=getenv("SWR_FRAME_CLOCK_CSV");if(p&&*p){f=fopen(p,"w");if(f)fprintf(f,"ns,frame,object,previous_polls,previous_us,current_us,elapsed_us,minimum_ms,target_fps,clamp_dt,output_dt\n");}}
+   if(f){KThread*t=kthread_cur();if(t&&t->is_main&&t->cpu.x[30]==0x8085d70ull){
+     if(frame!=g_frames){u64 obj=t->cpu.x[19];MemBlock b;mem_query(obj,&b);
+       if((b.perm&PERM_R)&&obj>=b.addr&&b.size>=76&&obj-b.addr<=b.size-76){
+         i64 prev,cur,elapsed,minimum;float fps,clamp,dt;
+         memcpy(&prev,GP(obj+16),8);memcpy(&cur,GP(obj+24),8);memcpy(&elapsed,GP(obj+32),8);memcpy(&minimum,GP(obj+56),8);
+         memcpy(&fps,GP(obj+64),4);memcpy(&clamp,GP(obj+68),4);memcpy(&dt,GP(obj+48),4);
+         fprintf(f,"%llu,%d,%llx,%llu,%lld,%lld,%lld,%lld,%.9g,%.9g,%.9g\n",(unsigned long long)plat_ns(),g_frames,(unsigned long long)obj,(unsigned long long)polls,(long long)prev,(long long)cur,(long long)elapsed,(long long)minimum,fps,clamp,dt);
+         if(g_frames%60==0)fflush(f);
+       }frame=g_frames;polls=0;
+     }polls++;
+   }}
+  }
+
+  /* Inert diagnostic: observe actual SDK tick callers on the guest main thread.
+     Return the same unscaled timestamp; never alter game timing. */
+  static int checked;static FILE*trace;
+  if(!checked){checked=1;const char*path=getenv("SWR_TRACE_MAIN_TICKS");if(path&&*path){trace=fopen(path,"w");if(trace)fprintf(trace,"guest_frame,pc,lr,ticks,host_ns,x19,x20,x21,x22\n");}}
+  if(trace){KThread*t=kthread_cur();if(t&&t->is_main){
+    static u64 last_lr[128];static int last_frame[128],used,rows;u64 lr=t->cpu.x[30];int slot=0;
+    for(;slot<used;slot++)if(last_lr[slot]==lr)break;
+    if(slot==used&&used<128){last_lr[used]=lr;last_frame[used++]=-1;}
+    if(slot<128&&last_frame[slot]!=g_frames){last_frame[slot]=g_frames;
+      fprintf(trace,"%d,%llx,%llx,%llu,%llu,%llx,%llx,%llx,%llx\n",g_frames,(unsigned long long)t->cpu.pc,(unsigned long long)lr,(unsigned long long)value,(unsigned long long)plat_ns(),(unsigned long long)t->cpu.x[19],(unsigned long long)t->cpu.x[20],(unsigned long long)t->cpu.x[21],(unsigned long long)t->cpu.x[22]);if((++rows&255)==0)fflush(trace);
+    }
+  }}return value;
+}
+
+void swr_fpcr_apply(CPU* c){
+#if defined(__aarch64__)
+  /* arm64 host: just load the guest FPCR (FZ, rounding, DN, AHP) */
+  u64 v=(u64)(c->fpcr&0x07C00000u); __asm__ __volatile__("msr fpcr, %0"::"r"(v));
+#elif defined(__x86_64__) || defined(_M_X64)
+  u32 mx; __asm__ __volatile__("stmxcsr %0":"=m"(mx));
+  mx&=~(0x8040u|0x6000u);
+  if(c->fpcr&(1u<<24)) mx|=0x8040;                        /* FZ -> FTZ+DAZ */
+  static const u32 rm[4]={0,0x4000,0x2000,0x6000}; mx|=rm[(c->fpcr>>22)&3];
+  __asm__ __volatile__("ldmxcsr %0"::"m"(mx));
+#else
+  (void)c;
+#endif
+}
+
+static void rt_fpcr(CPU* c){ swr_fpcr_apply(c); }
+
+static void rt_sev(void){}
+
+static void rt_wfe(CPU* c){ (void)c; plat_yield(); }
+const RtAPI g_rtapi={swr_svc,rt_undef,rt_note_hint,rt_ticks,rt_brk,rt_fpcr,rt_sev,rt_wfe};
+
+/* ============================================================ system errors */
+void crash_report(void* host_pc, void* fault, int sig){
+  KThread* t=kthread_cur();
+  u64 ga=(u64)((u8*)fault-g_mem);
+  logf_(0,"\n*** Crash (signal %d) at host pc=%p, access to %p (game address %llx) ***\n",sig,host_pc,fault,(unsigned long long)ga);
+  { extern void rumble_stop_all(void); rumble_stop_all(); }   /* a crash during a rumble left the pad shaking (#93) */
+  { extern void mem_report(char*,int); char mr[200]; mem_report(mr,sizeof mr); logf_(0,"  memory: %s\n",mr);
+#ifdef _WIN32
+    { extern char __ImageBase; u64 b=(u64)(size_t)&__ImageBase, p=(u64)(size_t)host_pc; if(p>=b && p<b+0x10000000ull) logf_(0,"  in the runtime itself (exe offset +%llx), thread %s\n",(unsigned long long)(p-b), kthread_cur()? "of the game" : "of the runtime (GPU, audio or window)");
+      /* elsewhere: which DLL (a graphics driver's, a system one, the game code's) */
+      else { extern int plat_module_of(const void*, char*, int, u64*); char mn[260]; u64 mo=0;
+        if(plat_module_of(host_pc,mn,sizeof mn,&mo)) logf_(0,"  in %s (+%llx), a thread %s\n",mn,(unsigned long long)mo, kthread_cur()? "of the game" : "of the runtime (GPU, audio, video or window): a graphics driver's DLL here points at the driver");
+        else logf_(0,"  in no loaded module, a thread %s\n", kthread_cur()? "of the game" : "of the runtime"); } }
+#else
+    { Dl_info di; if(dladdr(host_pc,&di) && di.dli_fname)   /* which shared object: a graphics driver's, a system one, the game code's */
+        logf_(0,"  in %s (+%llx), a thread %s\n",di.dli_fname,(unsigned long long)((u8*)host_pc-(u8*)di.dli_fbase), kthread_cur()? "of the game" : "of the runtime (GPU, audio, video or window)"); }
+#if defined(__linux__) && !defined(__ANDROID__)
+    if(!kthread_cur()){ char tn[17]={0}; prctl(PR_GET_NAME,tn,0,0,0); logf_(0,"  runtime thread: %s\n",tn[0]? tn : "unnamed"); }
+    { /* the calls that led here (through the signal frame): a driver crash shows which of our calls into it, and from where.
+         The first lines are this handler. Offsets resolve with the same build's symbols */
+      void* bt[32]; int n=backtrace(bt,32);
+      for(int i=0;i<n;i++){ Dl_info d; if(dladdr(bt[i],&d) && d.dli_fname){ const char* b=strrchr(d.dli_fname,'/');
+          logf_(0,"  call %2d: %s +%llx%s%s\n",i,b? b+1 : d.dli_fname,(unsigned long long)((u8*)bt[i]-(u8*)d.dli_fbase),d.dli_sname? " " : "",d.dli_sname? d.dli_sname : ""); }
+        else logf_(0,"  call %2d: %p\n",i,bt[i]); } }
+#endif
+#endif
+    if(ga && ga<0x1000000ull) logf_(0,"  the address is a null pointer plus an offset: the game probably got NULL from its allocator (out of memory?). Try memory_gb=6 in the .ini\n"); }
+  if(g_mod){ /* closest recompiled fn below host pc */
+    u64 best=0, ga2=0; for(u32 i=0;i<g_mod->nentries;i++){ u64 f=(u64)(size_t)g_mod->entry_fn[i]; if(f<=(u64)(size_t)host_pc && f>best){ best=f; ga2=g_mod->entry_addr[i]; } }
+    if(best && (u64)(size_t)host_pc-best<0x100000) logf_(0,"  inside the recompiled code of game function %llx (+%llx on the host)\n",(unsigned long long)ga2,(unsigned long long)((u64)(size_t)host_pc-best)); }
+  if(t){ logf_(0,"  thread %llu (%s)\n",(unsigned long long)t->id,t->name); kernel_dump_regs(&t->cpu); }
+#ifdef _WIN32
+  else { extern const char* plat_diag_role_get(void); const char* r=plat_diag_role_get(); logf_(0,"  runtime thread: %s\n", r? r : "unnamed"); }
+#endif
+  { extern void glq_crash_note(void); glq_crash_note(); }
+  save_hints();
+  fatal("The game crashed (invalid memory access). See the .log.");
+}
+
+/* ============================================================ options */
+/* legacy (spanish) key names -> current ones */
+static const char* const INI_ALIAS[][2]={
+  {"modo_tv","docked"},{"idioma","language"},{"resolucion","resolution"},{"resolucion_dinamica","dynamic_resolution"},
+  {"resolucion_minima","dynamic_resolution_min"},{"resolucion_dinamica_del_juego","game_dynamic_resolution"},{"sombras","shadows"},
+  {"perfil","profile"},{"compilador_prioridad_baja","low_priority_shader_compiler"},{"vsync_forzado","forced_vsync"},
+  {"grabacion_fluida","smooth_recording"},{"grabacion_fps","recording_fps"},{"lsfg_objetivo","lsfg_target"},
+  {"lsfg_multiplicador","lsfg_multiplier"},{"lsfg_flujo","lsfg_flow"},{"lsfg_resolucion","lsfg_resolution"},
+  {"lossless_ruta","lossless_path"},{"controles","touch_controls"},{"controles_opacidad","touch_controls_opacity"},{NULL,NULL}};
+
+static const char* ini_norm(const char* k){ for(int i=0;INI_ALIAS[i][0];i++) if(!strcmp(k,INI_ALIAS[i][0])) return INI_ALIAS[i][1]; return k; }
+/* everything we read, so the rewrite keeps unknown keys */
+#define INI_MAXK 128
+static char g_ini_k[INI_MAXK][64], g_ini_v[INI_MAXK][1024]; static int g_ini_n;
+
+static void ini_store(const char* k, const char* v){ for(int i=0;i<g_ini_n;i++) if(!strcmp(g_ini_k[i],k)){ strncpy(g_ini_v[i],v,1023); return; }
+  if(g_ini_n<INI_MAXK){ strncpy(g_ini_k[g_ini_n],k,63); strncpy(g_ini_v[g_ini_n],v,1023); g_ini_n++; } }
+
+static const char* ini_saved(const char* k, const char* def){ for(int i=0;i<g_ini_n;i++) if(!strcmp(g_ini_k[i],k)) return g_ini_v[i]; return def; }
+/* one-launch settings (--key=value on the command line, cli_parse): they sit on top of the saved values for this launch
+   only. ini_write never writes them, and a change of the same key in game replaces them (and that change is saved) */
+#define CLI_MAXK 64
+static char g_cli_k[CLI_MAXK][64], g_cli_v[CLI_MAXK][1024]; static int g_cli_n;
+static const char* cli_get(const char* k){ for(int i=0;i<g_cli_n;i++) if(!strcmp(g_cli_k[i],k)) return g_cli_v[i]; return NULL; }
+static void cli_drop(const char* k){ for(int i=0;i<g_cli_n;i++) if(!strcmp(g_cli_k[i],k)){
+    LOG("settings: %s changed in game: its one-launch value (%s) ends\n",k,g_cli_v[i]);
+    g_cli_n--; if(i<g_cli_n){ memcpy(g_cli_k[i],g_cli_k[g_cli_n],64); memcpy(g_cli_v[i],g_cli_v[g_cli_n],1024); } return; } }
+static const char* ini_get(const char* k, const char* def){ const char* v=cli_get(k); return v? v : ini_saved(k,def); }
+const char* settings_cli(const char* k){ return cli_get(k); }   /* the Play screen (dread_ui/fe.cpp) shows and drops them too */
+void settings_cli_drop(const char* k){ cli_drop(k); }
+
+static void env_switch(const char* name, int on);
+int hid_ini(const char* k, const char* v);   /* svc_hid.c */
+static void ini_apply(const char* k, const char* v){
+    if(!strcmp(k,"docked")) g_opt_docked=atoi(v);
+    else if(!strcmp(k,"controller_map")){ snprintf(g_opt_pad_map,sizeof g_opt_pad_map,"%s",v); }
+    else if(!strcmp(k,"menu_buttons")){ extern int g_opt_menu_swap; g_opt_menu_swap= !strcmp(v,"swap"); }
+    else if(!strcmp(k,"keyboard_map")){ snprintf(g_opt_kb_map,sizeof g_opt_kb_map,"%s",v); }
+    else if(!strcmp(k,"mouse_aim")) g_opt_mouse_aim=atoi(v)!=0;
+    else if(!strcmp(k,"mouse_aim_toggle")) g_opt_mouse_toggle=atoi(v)!=0;
+    else if(!strcmp(k,"mouse_sensitivity")){ g_opt_mouse_sens=atoi(v); if(g_opt_mouse_sens<10) g_opt_mouse_sens=10; if(g_opt_mouse_sens>1000) g_opt_mouse_sens=1000; }
+    else if(!strcmp(k,"mouse_buttons")){ snprintf(g_opt_mouse_buttons,sizeof g_opt_mouse_buttons,"%s",v); extern void mouse_map_reset(void); mouse_map_reset(); }
+    else if(!strcmp(k,"button_icons")) snprintf(g_opt_button_icons,sizeof g_opt_button_icons,"%s",v);
+    else if(!strcmp(k,"live_button_icons")){ extern int g_opt_live_icons; g_opt_live_icons=atoi(v)!=0; }   /* prompts.c, live */
+    else if(!strcmp(k,"controller_api")) g_opt_ctrl_api= !strcmp(v,"sdl")? 1 : !strcmp(v,"xinput")? 2 : 0;
+    else if(!strcmp(k,"controller_index")){ g_opt_ctrl_index=atoi(v); if(g_opt_ctrl_index<0) g_opt_ctrl_index=0; }
+    else if(!strcmp(k,"hd_rumble")){ extern int g_opt_hd_rumble; g_opt_hd_rumble=atoi(v)!=0; }   /* rumble_hd.c */
+    else if(!strcmp(k,"stick_sensitivity")){ extern int g_opt_stick_sens; g_opt_stick_sens=atoi(v); if(g_opt_stick_sens<25) g_opt_stick_sens=25; if(g_opt_stick_sens>300) g_opt_stick_sens=300; }
+    else if(!strcmp(k,"stick_snapback")){ extern int g_opt_snapback; g_opt_snapback=atoi(v)!=0; }
+    else if(!strcmp(k,"dpad_movement")){ extern int g_opt_dpad_move; g_opt_dpad_move=atoi(v)!=0; }
+    else if(!strcmp(k,"deck_trackpad_rumble")){ extern int g_opt_deck_pads; g_opt_deck_pads=atoi(v)!=0; }   /* rumble_hd.c */
+    else if(!strcmp(k,"rumble")){ extern int g_opt_rumble; g_opt_rumble=atoi(v); if(g_opt_rumble<0) g_opt_rumble=0; if(g_opt_rumble>200) g_opt_rumble=200; }   /* svc_hid.c */
+    else if(!strcmp(k,"stick_deadzone")){ g_opt_deadzone=atoi(v); if(g_opt_deadzone<0) g_opt_deadzone=0; if(g_opt_deadzone>30000) g_opt_deadzone=30000; }
+<<<<<<<
+    else if(hid_ini(k,v)){}   /* svc_hid.c: controller options */
+=======
+    else if(hid_ini(k,v)){}   /* svc_hid.c: the right stick's own dead zone and sensitivity, hold-to-toggle */
+>>>>>>>
+    else if(!strcmp(k,"language")) g_opt_lang=atoi(v);
+    else if(!strcmp(k,"log")) g_verbose=atoi(v);
+    else if(!strcmp(k,"diag")) g_opt_diag=atoi(v);
+    else if(!strcmp(k,"smooth_recording")) g_opt_rec_smooth=atoi(v);
+    else if(!strcmp(k,"recording_fps")){ g_opt_rec_fps=atoi(v); if(g_opt_rec_fps<15) g_opt_rec_fps=15; if(g_opt_rec_fps>60) g_opt_rec_fps=60; }
+    else if(!strcmp(k,"fps_limit")) g_opt_fps=atoi(v);
+    else if(!strcmp(k,"video_async_retire")) g_opt_video_async_retire=atoi(v)!=0;
+    else if(!strcmp(k,"video_avx2")) g_opt_video_avx2=atoi(v)!=0;
+    else if(!strcmp(k,"video_block_copy")) g_opt_video_block_copy=atoi(v)!=0;
+    else if(!strcmp(k,"audio_eos_sample_count")) {}   /* always on since v0.3.1: old .ini values (often 0) are ignored */
+    else if(!strcmp(k,"audio_surround_downmix")) g_opt_audio_surround_downmix=atoi(v)!=0;
+    else if(!strcmp(k,"audio_channels")){ extern int g_opt_audio_51, g_opt_audio_mono; g_opt_audio_51= !strcmp(v,"5.1"); g_opt_audio_mono= !strcmp(v,"mono"); }
+    else if(!strcmp(k,"resolution")){ g_opt_resf=(float)atof(v); if(g_opt_resf<0.25f) g_opt_resf=0.25f; if(g_opt_resf>9.6f) g_opt_resf=9.6f; }   /* 9.6x = 16K at 16:9; the renderers lower it to what the GPU can hold */
+    else if(!strcmp(k,"shadows")) g_opt_shadows=atoi(v);
+    else if(!strcmp(k,"shadow_resolution")){ int s=atoi(v); g_opt_shadow_res= s>=4? 4 : s>=2? 2 : 1; }
+    else if(!strcmp(k,"bloom_quality")){ g_opt_bloom_hq= atoi(v); if(g_opt_bloom_hq<0||g_opt_bloom_hq>2) g_opt_bloom_hq=0; }
+    else if(!strcmp(k,"game_fxaa")) g_opt_game_fxaa= atoi(v)>0;
+    else if(!strcmp(k,"profile")) g_opt_prof=atoi(v);
+    else if(!strcmp(k,"low_priority_shader_compiler")) g_opt_cmp_low=atoi(v);
+    else if(!strcmp(k,"dynamic_resolution")) g_opt_resdyn=atoi(v);
+    else if(!strcmp(k,"dynamic_resolution_min")){ g_opt_resmin=(float)atof(v); if(g_opt_resmin<0.25f) g_opt_resmin=0.25f; if(g_opt_resmin>1) g_opt_resmin=1; }
+    else if(!strcmp(k,"forced_vsync")) g_opt_vsync=atoi(v);
+    else if(!strcmp(k,"game_dynamic_resolution")) g_opt_drs=atoi(v);   /* 1 = let the game's own DRS work */
+    else if(!strcmp(k,"memory_gb")){ extern int g_opt_mem_gb; g_opt_mem_gb=atoi(v); }
+    else if(!strcmp(k,"serialize_media_threads")) g_opt_media_turns=atoi(v);
+    else if(!strcmp(k,"fast_loading")) g_opt_fast_load=atoi(v);
+    else if(!strcmp(k,"sleep_waits")) g_opt_sleep_waits=atoi(v);
+    else if(!strcmp(k,"hdr")) g_opt_hdr=atoi(v);   /* native Vulkan HDR output (snxvk hdr.c) */
+    else if(!strcmp(k,"hdr_paper_white")){ g_opt_hdr_paper=atoi(v); if(g_opt_hdr_paper<80) g_opt_hdr_paper=80; if(g_opt_hdr_paper>1000) g_opt_hdr_paper=1000; }
+    else if(!strcmp(k,"hdr_peak")){ g_opt_hdr_peak=atoi(v); if(g_opt_hdr_peak<0) g_opt_hdr_peak=0; if(g_opt_hdr_peak>10000) g_opt_hdr_peak=10000; }
+    else if(!strcmp(k,"prebuild_shaders")){ extern int g_opt_prebuild; g_opt_prebuild=atoi(v); }   /* gpu_gl.c prebuild_shaders */
+    else if(!strcmp(k,"taa")) g_opt_taa=atoi(v)!=0;
+    else if(!strcmp(k,"ambient_occlusion")){ g_opt_ao=atoi(v); if(g_opt_ao<0) g_opt_ao=0; if(g_opt_ao>100) g_opt_ao=100; }
+    else if(!strcmp(k,"antialiasing")){ extern int g_opt_aa; g_opt_aa=atoi(v)!=0; }
+    else if(!strcmp(k,"sharpening")){ extern int g_opt_sharp; g_opt_sharp=atoi(v); if(g_opt_sharp<0) g_opt_sharp=0; if(g_opt_sharp>100) g_opt_sharp=100; }   /* gpu_gl.c present pass, snxvk hdr.c */   /* FXAA: gpu_gl.c present pass, snxvk hdr.c */
+    else if(!strcmp(k,"show_fps")) g_opt_show_fps=atoi(v)!=0;   /* FPS counter, live */
+    else if(!strcmp(k,"colour_filter")){ extern int g_opt_cfilter; g_opt_cfilter= !strcmp(v,"protanopia")? 1 : !strcmp(v,"deuteranopia")? 2 : !strcmp(v,"tritanopia")? 3 : 0; }   /* gpu_gl.c picture step, snxvk hdr.c; live */
+#ifndef SWR_NO_SKIPCUT
+    else if(!strcmp(k,"skip_cutscenes")){ g_opt_skip_cut=atoi(v); if(g_opt_skip_cut<0||g_opt_skip_cut>2) g_opt_skip_cut=1; env_switch("SWR_SKIP_CUTSCENES",g_opt_skip_cut!=0); }   /* read by the game DLL (code_141.c F_906E2A0), live */
+#endif
+    else if(!strcmp(k,"videos_16x9")){ extern int g_opt_videos_169; g_opt_videos_169=atoi(v)!=0; }   /* host1x.c, live */
+    else if(!strcmp(k,"anisotropy")){ g_opt_aniso=atoi(v); if(g_opt_aniso<0) g_opt_aniso=0; if(g_opt_aniso>16) g_opt_aniso=16; }
+    else if(!strcmp(k,"ultrawide")){ extern int g_opt_ultrawide; if(!aspect_given) g_opt_ultrawide=atoi(v); }   /* loader.c: theboy181's 21:9 patch */
+    else if(!strcmp(k,"aspect") && *v){ extern int g_opt_ultrawide;   /* aspect=16:9|21:9|16:10; overrides ultrawide= in any order */
+      aspect_given=1; g_opt_ultrawide= !strcmp(v,"21:9")? 1 : !strcmp(v,"16:10")? 2 : !strcmp(v,"32:9")? 4 : 0; }
+    else if(!strcmp(k,"vk_dynamic_vertex_input")){ extern void snxvk_ini_dyn_vi(const char*); snxvk_ini_dyn_vi(v); }   /* auto|0|1, snxvk_glue.c */
+    else if(!strcmp(k,"dlss")){ extern int snxvk_dlss_mode; snxvk_dlss_mode=atoi(v); }   /* native Vulkan: snxvk dlss.c; OpenGL: dlss_gl.c + gpu_gl.c dlg_* */
+    else if(!strcmp(k,"texture_threads")){ g_opt_tex_threads=atoi(v); if(g_opt_tex_threads<0) g_opt_tex_threads=0; if(g_opt_tex_threads>16) g_opt_tex_threads=16; }
+    else if(!strcmp(k,"fast_forward")) g_opt_ff=atoi(v);
+    else if(!strcmp(k,"fast_forward_speed")){ g_opt_ff_speed=atoi(v); if(g_opt_ff_speed<2) g_opt_ff_speed=2; if(g_opt_ff_speed>8) g_opt_ff_speed=8; }
+    else if(!strcmp(k,"fast_forward_hold")) g_opt_ff_hold=atoi(v)!=0;
+    else if(!strcmp(k,"game_speed")){ g_opt_game_speed=atoi(v); if(g_opt_game_speed<50) g_opt_game_speed=50; if(g_opt_game_speed>100) g_opt_game_speed=100; }
+    else if(!strcmp(k,"volume")){ g_opt_volume=atoi(v); if(g_opt_volume<0) g_opt_volume=0; if(g_opt_volume>200) g_opt_volume=200; }
+    else if(!strcmp(k,"music_volume")){ extern int g_opt_music_volume; g_opt_music_volume=atoi(v); if(g_opt_music_volume<0) g_opt_music_volume=0; if(g_opt_music_volume>100) g_opt_music_volume=100; }   /* audio.c */
+    else if(!strcmp(k,"fanfare_volume")){ extern int g_opt_fanfare_volume; g_opt_fanfare_volume=atoi(v); if(g_opt_fanfare_volume<0) g_opt_fanfare_volume=0; if(g_opt_fanfare_volume>100) g_opt_fanfare_volume=100; }
+    else if(!strcmp(k,"ambience_volume")){ extern int g_opt_ambience_volume; g_opt_ambience_volume=atoi(v); if(g_opt_ambience_volume<0) g_opt_ambience_volume=0; if(g_opt_ambience_volume>100) g_opt_ambience_volume=100; }
+    else if(!strcmp(k,"effects_volume")){ extern int g_opt_effects_volume; g_opt_effects_volume=atoi(v); if(g_opt_effects_volume<0) g_opt_effects_volume=0; if(g_opt_effects_volume>100) g_opt_effects_volume=100; }
+    else if(!strcmp(k,"heap_max_mb")){ extern u64 g_heap_max; g_heap_max=(u64)atoi(v)<<20; }
+    { extern void lsfg_ini(const char*, const char*); lsfg_ini(k,v); }
+    { extern void assists_ini(const char*, const char*); assists_ini(k,v); }   /* assists.c */
+    backend_ini(k,v); }
+
+/* the one-launch values over the saved ones, with the switches the game DLL reads (as settings_drain sets them) */
+static void cli_apply(void){
+  for(int i=0;i<g_cli_n;i++){ const char* k=g_cli_k[i]; const char* v=g_cli_v[i]; ini_apply(k,v);
+    if(!strcmp(k,"cutscenes_60fps")) env_switch("SWR_CUTSCENES_60FPS",atoi(v)!=0);
+    else if(!strcmp(k,"loading_60fps")) env_switch("SWR_LOADING_60",atoi(v)!=0);
+    else if(!strcmp(k,"wait_for_shaders")) env_switch("SWR_SYNC_SHADERS",atoi(v)!=0); } }
+void ini_load(const char* path){
+  FILE* f=fopen(path,"r"); if(!f){ cli_apply(); return; } char ln[1200];
+  while(fgets(ln,sizeof ln,f)){ char* eq=strchr(ln,'='); if(!eq||ln[0]==';'||ln[0]=='#'||ln[0]=='[') continue; *eq=0; char* v=eq+1; char* nl=strpbrk(v,"\r\n"); if(nl) *nl=0;
+    char* k=ln; while(*k==' '||*k=='\t') k++; char* ke=k+strlen(k); while(ke>k && (ke[-1]==' '||ke[-1]=='\t')) *--ke=0; while(*v==' '||*v=='\t') v++;
+    { char* ve=v+strlen(v); while(ve>v && (ve[-1]==' '||ve[-1]=='\t')) *--ve=0; }
+    if(!strcmp(k,"vsync")) continue;   /* removed option */
+    const char* kn=ini_norm(k); ini_store(kn,v); ini_apply(kn,v); }
+  fclose(f); cli_apply(); }
+/* rewrite the ini on every start: sorted, all keys, with help text */
+typedef struct { const char* key; const char* def; const char* help; } IniOpt;
+typedef struct { const char* title; const IniOpt* o; } IniSec;
+static const IniOpt INI_DISPLAY[]={
+  {"docked","0","1 = TV mode (1920x1080 / 1600x900 games), 0 = handheld mode (1280x720)"},
+  {"fullscreen","1","1 = start in fullscreen (F11 or Alt+Enter toggles it in game)"},
+  {"aspect","","Picture shape (docked mode): 16:9, 21:9 (= ultrawide=1), 32:9 (2560x720 base, super-ultrawide) or\n;   16:10 (1440x900 base, fills a Steam Deck 1280x800 or a 1920x1200 screen). Empty = use ultrawide=; when set it overrides ultrawide="},
+  {"videos_16x9","1","1 = the story videos (prologue, flashbacks, ending) keep their 16:9 shape at 21:9, 32:9 and 16:10, with black\n;   bars. 0 = they fill the screen and lose the top and bottom (or the sides at 16:10)"},
+  {"ultrawide","0","1 = 21:9 picture for ultrawide monitors (theboy181's 21:9 patch for Dread v2.1.0,\n;   github.com/theboy181/switch-ptchtxt-mods; minor cut-offs in videos and some menus). 0 = 16:9"},
+  {"language","1","Game language: 0 Japanese, 1 English (US), 2 French, 3 German, 4 Italian, 5 Spanish,\n;   6 Chinese, 7 Korean, 8 Dutch, 10 Russian, 11 Taiwanese, 12 English (UK),\n;   13 French (Canada), 14 Spanish (Latin America)"},
+  {NULL,NULL,NULL}};
+static const IniOpt INI_GRAPHICS[]={
+  {"resolution","1","Internal 3D resolution: 1 = native, 2 = double, 0.75 / 0.5 = faster (applies live)"},
+  {"dynamic_resolution","0","1 = lower the resolution automatically when the GPU can't keep up (down to dynamic_resolution_min)"},
+  {"dynamic_resolution_min","0.6","Lowest internal resolution allowed by dynamic_resolution"},
+  {"game_dynamic_resolution","0","1 = let the game lower its own resolution like on the console (0 = always full resolution)"},
+#ifndef SWR_NO_SKIPCUT
+  {"skip_cutscenes","0","1 = hold - (or + then -) to skip any cutscene the game lets you skip, even the first time; a prompt shows top left.\n;   2 = they skip by themselves, and so do the story pages of a new game"},
+#endif
+  {"show_fps","0","1 = FPS counter in the top-left corner (frames that reach the screen)"},
+  {"antialiasing","0","1 = smooth jagged edges (FXAA on the final picture; OpenGL and native Vulkan). Not needed at\n;   resolution above 1 (the downscale already averages) or with DLAA"},
+  {"taa","0","1 = temporal anti-aliasing (OpenGL and native Vulkan): smooths edges and shimmer with the previous frames; restart to apply.\n;   Not used while DLAA runs"},
+  {"ambient_occlusion","0","0 = off, 1..100 = ambient occlusion strength (Intel XeGTAO; darkens creases and contact areas;\n;   OpenGL and native Vulkan)"},
+  {"sharpening","0","0 = off, 1..100 = sharpen the final picture (contrast-adaptive, like AMD CAS; OpenGL and native Vulkan)"},
+  {"colour_filter","off","off, protanopia, deuteranopia or tritanopia: a colour filter for colour-blind players on the final picture\n;   (daltonize: colours this eye confuses are shifted to ones it tells apart; OpenGL and native Vulkan; menus stay as they are)"},
+  {"anisotropy","0","Texture filtering at an angle: 0 = as the game asks, 2/4/8/16 = at least that much\n;   (sharper floors and walls seen at an angle; samplers are made at first use, so a change applies on the next start)"},
+  {"hdr","0","1 = HDR output (renderer=vulkan_native, Windows HDR on): the game's picture on an HDR swapchain, highlights\n;   expanded toward the display's peak (like Windows Auto HDR). Falls back to SDR when the display offers no HDR"},
+  {"hdr_paper_white","200","HDR output: brightness of normal (SDR white) content in nits (80-1000)"},
+  {"hdr_peak","0","HDR output: brightest highlight in nits; 0 = what the display reports"},
+  {"prebuild_shaders","0","1 = before the game draws, build every shader the game ships (romfs/system/shd) into the\n;   shader cache, so they don't compile the first time they're used. The first start takes longer; later starts only\n;   look at changed files. Native Vulkan: the game's shaders are translated in the background at start and the\n;   pipeline recipes (vulkan_native/pipeline_recipes.bin) made from them"},
+  {"shadows","1","0 = disable shadow maps (more FPS)"},
+  {"shadow_resolution","1","1, 2 or 4: shadow map resolution on top of the resolution scale (sharper shadow edges; restart)"},
+  {"game_fxaa","0","1 = the game's own FXAA edge smoothing (softer). 0 = off: crisper (the default; at 2x and above it is always off)"},
+  {"bloom_quality","0","0 = bloom and lens flares as the game draws them, 1 = smooth: spread over the screen with a cubic filter (no blocky steps at 2x and above), 2 = off: no glow"},
+  {"renderer","opengl","opengl, or vulkan = the game still renders with OpenGL but Vulkan puts the frames on screen\n;   (falls back to OpenGL output if the GPU driver can't share images between the two; restart required),\n;   or vulkan_native = native Vulkan renderer from ScarletNX (GPL-3.0; falls back to OpenGL if it can't start)"},
+  {"dlss","0","1 = NVIDIA DLAA anti-aliasing (renderer=opengl or vulkan_native, RTX GPU, NVIDIA's nvngx_dlss.dll in the game folder: the Play screen downloads it from NVIDIA):\n;   DLSS at the internal resolution with the game's own motion vectors; the HUD is untouched. 0 = off"},
+  {NULL,NULL,NULL}};
+static const IniOpt INI_PERF[]={
+  {"audio_channels","stereo","stereo, mono (left and right both play the whole mix; applies live), or 5.1: the game's\n;   six-channel mix (front, centre, LFE, rear) to a 5.1 speaker set (Windows; a stereo device gets Windows' own downmix)"},
+  {"audio_surround_downmix","0","1 = include all six audio channels in stereo output (experimental)"},
+  {"fps_limit","1","1 = 60 FPS (the speed of a Switch), 0 = unlimited, or a cap: 30 and 40 save battery (#39), 90..240 for fast screens.\n;   The game measures real elapsed time, so it keeps its speed at any cap; slow-motion moments run at 60. F4 changes it in game"},
+  {"video_async_retire","0","1 = retire obsolete video pictures on a bounded worker (experimental; restart required)"},
+  {"video_avx2","0","1 = exact AVX2 video color conversion when supported (experimental; restart required)"},
+  {"video_block_copy","0","1 = grouped video tiled-row copies (experimental; restart required)"},
+  {"forced_vsync","0","1 = always wait for vsync (can lower FPS a lot on slow PCs)"},
+  {"memory_gb","0","Memory the game sees: 0 = automatic (3.2 GB like the console, more for games that need it,\n;   e.g. Tears of the Kingdom), 4 = console (3.2 GB), 6 or 8 = extended (like yuzu's extended memory layout)"},
+  {"low_priority_shader_compiler","1","1 = compile shaders at low priority (less stutter on weak CPUs)"},
+  {"fast_forward","0","1 = Tab (or both stick clicks, L3+R3) toggles fast forward: the game clock runs faster, e.g. to\n;   shorten elevator and train rides (their animations follow the clock). Turn it off again before playing"},
+  {"fast_forward_speed","3","Fast forward speed, 2-8 times"},
+  {"fast_forward_hold","0","1 = fast forward runs only while Tab (or L3+R3) is held; 0 = each press switches it on or off"},
+  {"game_speed","100","Slow motion: the game runs at this percent of its speed (50-100; 100 = normal). The sound keeps its pitch"},
+  {"fast_loading","0","1 = shorten the game's fixed 60 ms pauses during loads and reloads to 1 ms (faster loading;\n;   0 = keep the console's original timing)"},
+  {"sleep_waits","1","1 = threads waiting on the OpenGL thread sleep instead of spinning (frees CPU on 2-4 core\n;   PCs and laptops); 0 = spin like older versions"},
+  {"texture_threads","0","Threads that unpack texture loads: 0 = automatic (all cores), 1 = one thread like older versions"},
+  {"serialize_media_threads",MEDIA_TURNS?"1":"0","1 = video/media threads that share a core on the Switch take turns like on the console\n;   (guards against a rare freeze when a video stops); 0 = run them fully in parallel"},
+  {NULL,NULL,NULL}};
+static const IniOpt INI_FG[]={
+#ifndef SWR_RELEASE
+  {"lsfg","0","In-game frame generation (LSFG). Uses the Lossless.dll from YOUR Lossless Scaling\n;   (copy it into this folder or set lsfg_dll). Only generates frames when the game is below lsfg_target"},
+  {"lsfg_target","60","Target FPS for frame generation"},
+  {"lsfg_multiplier","2","2 = x2, 3 = x3, 4 = x4"},
+  {"lsfg_flow","0.5","Flow scale: 1 = best quality, 0.5 = faster (recommended on integrated GPUs)"},
+  {"lsfg_resolution","720","Resolution (height) used for frame generation"},
+  {"lsfg_dll","","Path to Lossless.dll (empty = search automatically)"},
+  {"lossless_scaling","0","1 = also launch the Lossless Scaling app with the game (not needed when using lsfg)"},
+  {"lossless_path","","Path to LosslessScaling.exe (empty = search in Steam)"},
+#endif
+  {NULL,NULL,NULL}};
+static const IniOpt INI_INPUT[]={
+  {"controller_map","","16 comma-separated button destinations (0..15, -1 disabled); empty = default. Keyboard and sticks unchanged."},
+  {"menu_buttons","game","game = the buttons as the game has them; swap = A and B exchanged while a menu is open\n;   (pause, map, options, dialogs, Game Over, title and file select): confirm on the bottom button like on Xbox and\n;   PlayStation, gameplay unchanged"},
+  {"keyboard_map","","keyboard keys for A B X Y L3 R3 L R ZL ZR + - D-pad left up right down, then left stick left up right\n;   down and right stick left up right down: 24 comma-separated Windows key codes, two keys joined by + (88+32),\n;   0 = none. Empty = default (the Play screen's Controls page sets it)"},
+  {"mouse_aim","1","1 = mouse free aim: hold the right mouse button (the game's L, free aim) and move the mouse to aim\n;   in any direction; left click shoots (Y), middle click arms missiles (R). The cursor hides over the game"},
+  {"mouse_aim_toggle","0","1 = the aim button (right) turns free aim on and off instead of being held: for touchpads, where a\n;   button can't be held while the finger moves"},
+  {"mouse_sensitivity","100","mouse free aim: how far the mouse moves for a full turn of the aim, in percent (10-1000)"},
+  {"mouse_buttons","y,l,r,-,-","mouse buttons left, right, middle, back, forward as Switch buttons: a b x y l r zl zr plus\n;   minus lstick rstick, - for none. The one set to l aims with the mouse while held"},
+  {"button_icons","auto","the game's button pictures: auto = from the controller connected at start (Xbox and Steam Deck:\n;   Xbox icons, DualShock 4: PS4, DualSense: PS5, Switch or none: the originals), or switch, xbox, ps4, ps5.\n;   Needs the icon packs in Metroid Dread_data\\mods (the Play screen downloads them: Controls > Button icons)"},
+  {"live_button_icons","0","1 = the runtime draws the button icons itself, from the game's own font: they follow\n;   button_icons (auto: the controller in use, live), controller_map and menu_buttons, with no icon pack;\n;   0 = the game's own icons, or the icon packs above"},
+  {"controller_api","auto","auto = SDL2 when SDL2.dll is next to the game (Bluetooth/USB Switch Pro, DualShock 4,\n;   DualSense, 8BitDo, Xbox...), else XInput. sdl or xinput to force one"},
+  {"controller_index","0","0 = first connected controller, 1.. = that controller (in connection order) is player 1"},
+  {"stick_deadzone","7000","stick dead zone (0..30000, out of 32767)"},
+  {"rumble","100","controller rumble strength in percent (0 = off, up to 200): the game's HD rumble on the pad's two motors"},
+  {"hd_rumble","1","1 = HD rumble on Switch Pro Controller, Joy-Con and DualSense: the game's own vibration frequencies,\n;   left and right (needs SDL2 2.0.18+). Other pads always use their two motors"},
+  {"stick_sensitivity","100","stick sensitivity in percent after the dead zone (25..300; 100 = as read)"},
+<<<<<<<
+=======
+  {"stick_deadzone_right","","the right stick's own dead zone (0..30000); empty = the same as stick_deadzone"},
+  {"stick_sensitivity_right","","the right stick's own sensitivity in percent (25..300); empty = the same as stick_sensitivity"},
+>>>>>>>
+  {"toggle_buttons","","buttons that toggle instead of being held: one press holds the button down, the next lets it go.\n;   Comma-separated game buttons: a b x y l r zl zr lstick rstick (l = free aim). Empty = none. Opening a menu\n;   (the in-game menu, or the game's pause menu, map or a dialog) lets go of every held one"},
+  {"stick_snapback","0","1 = ignore the left stick springing back past the centre for 60 ms after a release (no accidental turns)"},
+  {"dpad_movement","0","1 = the D-pad also moves Samus (8-way, full tilt); the D-pad's own buttons move to the right stick"},
+  {"deck_trackpad_rumble","0","1 = on a Steam Deck the trackpads also play the game's vibration frequencies, on top of the grip motors"},
+  {NULL,NULL,NULL}};
+static const IniOpt INI_AUDIO[]={
+  {"volume","100","Master volume in percent (0-200, applies live)"},
+  {"music_volume","100","Music in percent of its level (0-100, applies live; 0 = no music): area, boss and title music and\n;   cutscene scores. Sound effects, ambience and voices keep their level"},
+  {"fanfare_volume","100","Item and upgrade jingles in percent of their level (0-100, applies live)"},
+  {"ambience_volume","100","Room ambience (wind, machines, water, creatures in the background) in percent (0-100, applies live)"},
+  {"effects_volume","100","Everything else in percent (0-100, applies live): sound effects, voices and menu sounds"},
+  {NULL,NULL,NULL}};
+static const IniOpt INI_ASSIST[]={   /* assists.c */
+  {"damage_taken","100","Damage Samus takes, in percent: 50 (half), 100 (as the game), 200 (double) or 400 (quadruple). Applies live"},
+  {NULL,NULL,NULL}};
+/* front end (dread_ui/fe.cpp) and in-game menu (dread_ui/ov.cpp); the runtime itself only stores them */
+static const IniOpt INI_LAUNCHER[]={
+  {"wait_for_shaders","1","1 = wait for new shaders before drawing (no missing objects, a short stutter the first time);\n;   0 = compile them in the background (no stutter, objects can pop in). Applies on the next start"},
+  {"loading_60fps","1","1 = draw elevator, train and loading screens at 60 FPS (the game draws them at 30)"},
+  {"cutscenes_60fps","1","1 = cutscenes at the frame-rate limit (port of theboy181's 60fps patch for Dread v2.1.0);\n;   0 = the game's own 30 FPS"},
+  {"skip_launcher","0","1 = start the game directly, without the Play screen"},
+  {"menu_shortcut","home","Controller button that opens the in-game menu (F1 on the keyboard always works):\n;   home = Home / Guide / PS button, minus_plus = - and + together, l3_r3 = both stick clicks held 1 second"},
+  {"launcher_nav","1","1 = navigate the Play screen and menus with a controller"},
+  {"launcher_prompts","auto","Button prompts: auto, xbox, playstation, nintendo, positions"},
+  {"launcher_bindings","1,0,6,7,10","Menu buttons by position (confirm, back, previous page, next page, play):\n;   0 right, 1 bottom, 2 top, 3 left face button, 6 L, 7 R, 10 +, 11 -"},
+  {"migrated_from","","Where settings and saves were imported from on the first start (informational)"},
+  {"setup_base","","The game folder used by the last setup (for Check game files and rebuild)"},
+  {"setup_update","","The separate update folder used by the last setup, if any"},
+  {NULL,NULL,NULL}};
+static const IniOpt INI_REC[]={
+  {"smooth_recording","1","1 = F7 recordings are always smooth: the game runs in slow motion while recording\n;   if the PC can't keep up, but the exported video plays at normal speed with no stutter"},
+  {"recording_fps","60","FPS of the exported video (constant)"},
+  {NULL,NULL,NULL}};
+static const IniOpt INI_DBG[]={
+  {"log","1","Log detail: 1 = normal, 2 = everything (slow)"},
+  {"diag","0","1 = automatic diagnostic dumps (F5 always works)"},
+  {"profile","0","1 = write profile.txt every 10 seconds (CPU profiler)"},
+  {NULL,NULL,NULL}};
+#ifndef SWR_RELEASE
+static const IniSec INI_SECS[]={{"Display",INI_DISPLAY},{"Graphics",INI_GRAPHICS},{"Performance",INI_PERF},{"Frame generation",INI_FG},{"Input",INI_INPUT},{"Audio",INI_AUDIO},{"Assists",INI_ASSIST},{"Launcher",INI_LAUNCHER},{"Recording",INI_REC},{"Debug",INI_DBG},{NULL,NULL}};
+#else
+static const IniSec INI_SECS[]={{"Display",INI_DISPLAY},{"Graphics",INI_GRAPHICS},{"Performance",INI_PERF},{"Input",INI_INPUT},{"Audio",INI_AUDIO},{"Assists",INI_ASSIST},{"Launcher",INI_LAUNCHER},{"Recording",INI_REC},{"Debug",INI_DBG},{NULL,NULL}};
+#endif
+static char g_ini_path[1400]; static u64 g_ini_mtime;
+
+static u64 file_mtime(const char* p){ struct stat st; if(stat(p,&st)) return 0; return (u64)st.st_mtime; }
+
+static int ini_known(const char* k){ for(int s=0;INI_SECS[s].title;s++) for(const IniOpt* o=INI_SECS[s].o;o->key;o++) if(!strcmp(o->key,k)) return 1; return 0; }
+
+/* --key=value for every key of the tables above, for this launch only, and --help from the same tables. Keys that are
+   records, not choices, are left out. A flag wins over the environment variable that otherwise overrides its setting */
+static const char* const CLI_RECORDS[]={"migrated_from","setup_base","setup_update",NULL};
+static const char* const CLI_ENV[][2]={{"aspect","SWR_ULTRAWIDE"},{"ultrawide","SWR_ULTRAWIDE"},{"fast_loading","SWR_FAST_LOADING"},
+  {"game_fxaa","SWR_NO_FXAA"},{NULL,NULL}};
+/* the runtime's own test options, which backend_ini reads (backend_*.c) */
+static const char* const CLI_TEST[]={"seconds","frames","shot","shot_every","script","press","press_at","press_len",NULL};
+static int cli_listed(const char* const* l, const char* k){ for(;*l;l++) if(!strcmp(*l,k)) return 1; return 0; }
+static int cli_flag(const char* k){ return ini_known(k) && !cli_listed(CLI_RECORDS,k); }
+static int cli_number(const char* s){ char* e; if(!*s) return 0; (void)strtod(s,&e); return *e==0; }
+static void cli_help(void){
+  printf("Usage: %s [--play | --launcher] [--key=value ...]\n\n"
+         "  --play          start the game without the Play screen\n"
+         "  --launcher      show the Play screen even with skip_launcher=1\n"
+         "  -v              log everything (as log=2)\n"
+         "  --help          this list\n\n"
+         "Settings for this launch only: --key=value with any key below. The .ini keeps its own values; a setting you\n"
+         "change in game is saved as usual. The values are those of %s.ini:\n",g_exename,g_exename);
+  for(int s=0;INI_SECS[s].title;s++){ int any=0;
+    for(const IniOpt* o=INI_SECS[s].o;o->key;o++){ if(!cli_flag(o->key)) continue;
+      if(!any){ printf("\n[%s]\n",INI_SECS[s].title); any=1; }
+      printf("  --%s=VALUE   (default: %s)\n      ",o->key,*o->def? o->def : "empty");
+      for(const char* h=o->help;*h;h++){ if(h[0]=='\n' && h[1]==';'){ h+=1; while(h[1]==' ') h++; printf("\n      "); } else putchar(*h); }
+      putchar('\n'); } }
+  fflush(stdout); }
+/* 0 = go on, else the exit code */
+static int cli_parse(int argc, char** argv){
+  for(int i=1;i<argc;i++){
+    if(!strcmp(argv[i],"--help") || !strcmp(argv[i],"-h")){ cli_help(); return -1; }
+    if(strncmp(argv[i],"--",2) || !strchr(argv[i],'=')) continue;
+    char k[64]; const char* opt=argv[i]+2; const char* e=strchr(opt,'='); size_t n=(size_t)(e-opt); if(n>=sizeof k) n=sizeof k-1;
+    memcpy(k,opt,n); k[n]=0; const char* v=e+1; const char* kn=ini_norm(k);
+    if(!cli_flag(kn)){ if(!cli_listed(CLI_TEST,kn)) fprintf(stderr,"%s: --%s is not a setting (--help lists them); ignored\n",g_exename,k); continue; }
+    { const char* def="";   /* a setting whose default is a number takes a number */
+      for(int s=0;INI_SECS[s].title;s++) for(const IniOpt* o=INI_SECS[s].o;o->key;o++) if(!strcmp(o->key,kn)) def=o->def;
+      if(cli_number(def) && !cli_number(v)){ fprintf(stderr,"%s: --%s=%s: a number is needed (default %s; --help lists the values)\n",g_exename,k,v,def); return 2; } }
+    if(strlen(v)>=sizeof g_cli_v[0]){ fprintf(stderr,"%s: --%s: value too long\n",g_exename,k); return 2; }
+    int j=0; while(j<g_cli_n && strcmp(g_cli_k[j],kn)) j++;
+    if(j==g_cli_n){ if(g_cli_n==CLI_MAXK) continue; g_cli_n++; }
+    snprintf(g_cli_k[j],sizeof g_cli_k[j],"%s",kn); snprintf(g_cli_v[j],sizeof g_cli_v[j],"%s",v);
+    for(int x=0;CLI_ENV[x][0];x++) if(!strcmp(CLI_ENV[x][0],kn)) env_switch(CLI_ENV[x][1],0); }
+  return 0; }
+void ini_write(void){
+  if(!g_ini_path[0]) return;
+  char tmp[1450]; snprintf(tmp,sizeof tmp,"%s.tmp",g_ini_path); FILE* f=fopen(tmp,"w"); if(!f) return;
+  fprintf(f,"; =====================================================================\n");
+  fprintf(f,";  Metroid Dread - settings\n");
+  fprintf(f,";  Edit a value and save: most settings apply live while the game runs\n");
+  fprintf(f,";  (docked, language, fullscreen and frame generation apply on restart).\n");
+  fprintf(f,";  Keys in game: F1 menu, F3 screenshot, F4 FPS limit, F5 trace,\n");
+  fprintf(f,";  F7 record video, F8 full-res screenshot, F11 fullscreen.\n");
+  fprintf(f,"; =====================================================================\n");
+  for(int s=0;INI_SECS[s].title;s++){
+    fprintf(f,"\n[%s]\n",INI_SECS[s].title);
+    for(const IniOpt* o=INI_SECS[s].o;o->key;o++) fprintf(f,"; %s\n%s=%s\n",o->help,o->key,ini_saved(o->key,o->def)); }
+  int other=0; for(int i=0;i<g_ini_n;i++) if(!ini_known(g_ini_k[i])){ if(!other){ fprintf(f,"\n[Other]\n"); other=1; } fprintf(f,"%s=%s\n",g_ini_k[i],g_ini_v[i]); }
+  fclose(f);
+  remove(g_ini_path); if(rename(tmp,g_ini_path)) { remove(tmp); return; }
+  g_ini_mtime=file_mtime(g_ini_path); }
+/* in-game toggles (F4) get persisted */
+volatile int g_ini_dirty;
+
+void ini_set(const char* k, const char* v){ cli_drop(k); ini_store(k,v); g_ini_dirty=1; }
+
+void ini_open(const char* path){ strncpy(g_ini_path,path,sizeof g_ini_path-1); ini_load(path); ini_write(); }
+
+/* ini edited while running: reload and apply what we can live */
+void ini_poll(void){
+  if(!g_ini_path[0]) return; if(g_ini_dirty){ g_ini_dirty=0; ini_write(); return; } u64 m=file_mtime(g_ini_path); if(!m || m==g_ini_mtime) return;
+  g_ini_mtime=m; g_ini_n=0; ini_load(g_ini_path); LOG("settings: %s reloaded\n",g_ini_path); ini_write(); }
+
+/* settings changed by the in-game menu (GL thread) or the test hook: applied on the 60 Hz frontend loop like an ini
+   edit, then written back. Launcher keys that the game DLL reads from the environment are switched here too. */
+static PMutex g_setq_lock; static int g_setq_init; static char g_setq[32][2][256]; static int g_setq_n;
+void settings_queue(const char* k, const char* v){
+  if(!g_setq_init) return; pm_lock(&g_setq_lock);
+  if(g_setq_n<32){ snprintf(g_setq[g_setq_n][0],256,"%s",k); snprintf(g_setq[g_setq_n][1],256,"%s",v); g_setq_n++; }
+  pm_unlock(&g_setq_lock); }
+static void env_switch(const char* name, int on){
+#if defined(_WIN32)
+  SetEnvironmentVariableA(name,on?"1":NULL); { char b[160]; snprintf(b,sizeof b,"%s=%s",name,on?"1":""); _putenv(b); }
+#else
+  if(on) setenv(name,"1",1); else unsetenv(name);
+#endif
+  }
+/* The game's own FXAA (a post pass with 1x texel steps from its constants). Off by default ([Graphics] game_fxaa=0):
+   at 1x the picture is crisper without it (the owner's call, 2026-11-07), and above 1x it smears edges in steps of whole
+   guest pixels (stair-stepped edges on native Vulkan at 2x/3x), so it is always off there. Switched through SWR_NO_FXAA
+   (theboy181's flag, read by the game when its renderer starts at 0x8153888). A SWR_NO_FXAA set from outside is left
+   alone */
+static void game_fxaa_sync(void){
+  static int user=-1, was=-1; extern float g_opt_resf; extern int g_opt_game_fxaa;
+  if(user<0) user= getenv("SWR_NO_FXAA")!=NULL;
+  if(user) return;
+  int off= !g_opt_game_fxaa || g_opt_resf>1.001f;
+  if(off!=was){ was=off; env_switch("SWR_NO_FXAA",off); LOG("game FXAA %s\n",off? "off" : "on (game_fxaa=1, internal resolution 1x)"); } }
+const char* settings_get(const char* k, const char* def){ return ini_get(k,def); }
+static void settings_drain(void){
+  char q[32][2][256]; int n; pm_lock(&g_setq_lock); n=g_setq_n; memcpy(q,g_setq,sizeof q); g_setq_n=0; pm_unlock(&g_setq_lock);
+  for(int i=0;i<n;i++){ const char* k=q[i][0]; const char* v=q[i][1];
+    cli_drop(k); ini_store(k,v); ini_apply(k,v); g_ini_dirty=1; LOG("settings: %s=%s (in game)\n",k,v);
+    if(!strcmp(k,"cutscenes_60fps")) env_switch("SWR_CUTSCENES_60FPS",atoi(v)!=0);   /* read by the game DLL at every call */
+    else if(!strcmp(k,"loading_60fps")) env_switch("SWR_LOADING_60",atoi(v)!=0);
+    else if(!strcmp(k,"fullscreen")){ extern void backend_set_fullscreen(int); backend_set_fullscreen(atoi(v)!=0); } } }
+/* test only: SWR_TEST_SETTING="FRAME:key=value;FRAME:key=value" queues those changes at those guest frames */
+static void settings_test_hook(void){
+  static const char* s; static int init; if(!init){ init=1; s=getenv("SWR_TEST_SETTING"); }
+  while(s && *s){ char* e; long f=strtol(s,&e,10); if(e==s||*e!=':'){ s=NULL; break; } if(g_frames<f) break;
+    const char* kv=e+1; const char* end=strchr(kv,';'); const char* eq=strchr(kv,'='); size_t n=end? (size_t)(end-kv) : strlen(kv);
+    if(eq && eq<kv+n){ char k[128],v[256]; size_t kl=(size_t)(eq-kv); if(kl>127) kl=127; memcpy(k,kv,kl); k[kl]=0; size_t vl=n-kl-1; if(vl>255) vl=255; memcpy(v,eq+1,vl); v[vl]=0;
+      LOG("test setting: frame %d %s=%s\n",g_frames,k,v); settings_queue(k,v); }
+    s= end? end+1 : NULL; } }
+static void rando_test_hook(void){   /* test only: SWR_TEST_RANDO=FRAME:SEED ("-" = none) = the in-game menu's seed choice + RESTART */
+  static const char* s; static int init; if(!init){ init=1; s=getenv("SWR_TEST_RANDO"); }
+  if(!s || !*s) return; char* e; long f=strtol(s,&e,10); if(e==s || *e!=':'){ s=NULL; return; } if(g_frames<f) return;
+  extern int rando_choose(const char*); extern void rando_restart(void);
+  LOG("test: Randovania seed %s, restart\n",e+1); rando_choose(strcmp(e+1,"-")? e+1 : ""); s=NULL;
+#ifdef _WIN32
+  _putenv("SWR_TEST_RANDO=");   /* the restarted copy must not do it again */
+#else
+  unsetenv("SWR_TEST_RANDO");
+#endif
+  rando_restart(); }
+
+/* ============================================================ present */
+static u32* g_frame; static int g_fw, g_fh; static PMutex g_flock;
+static u64 g_last_present;
+
+void vi_convert_cpu(u64 a, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt, u32* out){
+  u32 bpp= (fmt==4||fmt==6||fmt==7)? 2 : 4;
+  u8* lin=malloc((size_t)w*h*bpp);
+  if(layout==3 || layout==2){
+    extern void deswizzle(u8* dst, u32 dst_pitch, const u8* src, u32 w_bytes, u32 h, u32 bh_log2);
+    deswizzle(lin,w*bpp,GP(a),w*bpp,h,bhl);
+  } else { for(u32 y=0;y<h;y++) memcpy(lin+(size_t)y*w*bpp,GP(a+(u64)y*pitch),w*bpp); }
+  if(bpp==4){ if(fmt==5){ for(size_t i=0;i<(size_t)w*h;i++){ u32 p=((u32*)lin)[i]; out[i]=(p&0xFF00FF00u)|((p>>16)&0xFF)|((p&0xFF)<<16); } } else memcpy(out,lin,(size_t)w*h*4); }
+  else { u16* s=(u16*)lin; for(size_t i=0;i<(size_t)w*h;i++){ u32 p=s[i], r,g,b;
+      if(fmt==4){ r=(p>>11)&31; g=(p>>5)&63; b=p&31; r=(r<<3)|(r>>2); g=(g<<2)|(g>>4); b=(b<<3)|(b>>2); }
+      else if(fmt==6){ r=(p>>11)&31; g=(p>>6)&31; b=(p>>1)&31; r=(r<<3)|(r>>2); g=(g<<3)|(g>>2); b=(b<<3)|(b>>2); }
+      else { r=((p>>12)&15)*17; g=((p>>8)&15)*17; b=((p>>4)&15)*17; }
+      out[i]=r|(g<<8)|(b<<16)|0xFF000000u; } }
+  free(lin);
+}
+
+/* Metroid Dread's slow motion (sliding under the wrecked E.M.M.I.): the main loop passes a time scale
+   (game object [[GOT 0x9CBF088]] +1700, float) to its frame timer F_8085CB8. Some game logic stops making
+   progress when the scaled step gets very small: at 240 FPS x 0.2 (0.8 ms per frame) Samus stays stuck under
+   the legs and dies. With a cap above 60, slow-motion frames are paced at 60, where it works as on the Switch.
+   g_pace_fps is the cap the pacers use; SWR_NO_SLOWMO_60=1 = old behaviour (tests). */
+volatile int g_pace_fps=1;
+/* The pacers' period for a cap (30 for cinematics, 60..240). Pacing 60 FPS to a 59.93 Hz panel's own rate (Steam Deck)
+   measured no better (2026-11-07: more late frames), so 60 stays 60. g_disp_hz: the screen's rate where the backend
+   knows it (backend_x11.c, logged) */
+volatile double g_disp_hz;
+u64 pace_period_ns(int pf){ if(pf<30 || pf>240) pf=60; return 1000000000ull/(u64)pf; }
+void* g_code_mod;   /* the loaded game code module */
+static const volatile int* g_particle_pool;   /* swr_particle_pool in a patched code DLL: the game's particle vertex-buffer
+                                                 pool size, set when the game makes the pool (1024 or 2048) */
+static void pace_update(void){
+  static int off=-1; if(off<0) off=getenv("SWR_NO_SLOWMO_60")!=NULL;
+  int f=g_opt_fps;
+  /* tests: SWR_TEST_SLOWMO="T:DUR:S0:S1;..." writes the game's time scale (linear S0 -> S1) for DUR seconds from T s
+     after the first present, then 1.0 once after the last segment: a hit pause (0.01:0.01) or a slide-like ramp anywhere on a route */
+  { static const char* ts; static int init; static u64 ns0; static int act;
+    if(!init){ init=1; ts=getenv("SWR_TEST_SLOWMO"); ns0=plat_ns(); }
+    if(ts && *ts){ double t,d; float s0,s1; double now=(double)(plat_ns()-ns0)*1e-9;
+      if(sscanf(ts,"%lf:%lf:%f:%f",&t,&d,&s0,&s1)!=4){ ts=NULL; }
+      else if(now>=t){ u64 g=*(volatile u64*)GP(0x9CBF088ull); u64 o= (g && g<(1ull<<40))? *(volatile u64*)GP(g) : 0;
+        const char* nx=strchr(ts,';');   /* a following segment continues from S1 (no 1.0 in between) */
+        float w= now<t+d? s0+(s1-s0)*(float)((now-t)/d) : (nx? s1 : 1.0f); u32 v; memcpy(&v,&w,4);
+        if(o && o<(1ull<<40)) *(volatile u32*)GP(o+1700)=v;
+        if(!act){ act=1; LOG("test: time scale %.3f -> %.3f for %.2f s\n",s0,s1,d); }
+        if(now>=t+d){ act=0; ts= nx? nx+1 : NULL; } } } }
+  /* below 60 too (30 and 40 FPS caps, #39): slow motion is paced at 60 there as well, the console's rate for those moments */
+  if(f!=1 && f!=60 && !off){ u64 g=*(volatile u64*)GP(0x9CBF088ull); u64 o= (g && g<(1ull<<40))? *(volatile u64*)GP(g) : 0;
+    if(o && o<(1ull<<40)){ float s; u32 v=*(volatile u32*)GP(o+1700); memcpy(&s,&v,4);
+      /* Two kinds (MEASURED, owner's 240 FPS runs on the E.M.M.I. save): a hit pause (a parry, a hit) drops the scale
+         from 1 to 0.010 in one frame and is back within ~0.22 s; the E.M.M.I. slide ramps DOWN (first slow frame
+         0.92-0.95), holds 0.2 and lasts ~1.7 s. Slow motion that starts above 0.1 gets 60 from its first frame, with no
+         cap too (#85, #80, #21: with a 0.4 s delay the slide fell short at 240 and Samus died right after it at 144).
+         A hit pause stays at the cap: at 60 every parry showed as a 0.22 s drop, and parries play out the same at 240
+         (same game-time length). One still slow after 0.4 s, or ramping down again, gets 60 as well. Caps below 60
+         (30, 40, #39) pace all slow motion at 60, the console's rate. SWR_SLOWMO_HITPAUSE_60=1 = hit pauses at 60 too
+         (the 2026-11-20 behaviour, tests) */
+      static int was, kind, hp60=-1; static float prev=1.0f; static u64 t0;
+      if(hp60<0) hp60=getenv("SWR_SLOWMO_HITPAUSE_60")!=NULL;
+      int slow= s>0.0f && s<0.95f; u64 now=plat_ns();
+      if(!slow) kind=0;
+      else if(!kind){ kind= s<0.1f? 1 : 2; t0=now; }
+      else if(kind==1 && ((s>=0.1f && s<prev-0.001f) || now-t0>=400000000ull)) kind=2;
+      prev=s;
+      int st= kind==2 || (kind==1 && (hp60 || (f>0 && f<60)))? 2 : kind;
+      if(st!=was){ was=st;
+        if(st==1) LOG("hit pause on (time scale %.3f): staying at the frame cap\n",s);
+        else LOG("slow motion %s (time scale %.3f): pacing at %d FPS\n",st?"on":"ended",s,st?60:f); }
+      if(st==2) f=60; } }
+  /* A video the game fast-forwards (a button held on the title screen or in a story video): 2x on the console, but the
+     game asks for its pictures faster the more often it runs, so 4x at 144 FPS (#93). Paced at 60 while it lasts
+     (host1x.c vp9video.inc v9_rate_note). SWR_NO_VIDEO_FF_60=1 = old behaviour (tests) */
+  { static int offv=-1; if(offv<0) offv=getenv("SWR_NO_VIDEO_FF_60")!=NULL;
+    extern volatile u64 g_v9_fast_until; static int was; int ff= !offv && (f>60 || f==0) && plat_ns()<g_v9_fast_until;
+    if(ff!=was){ was=ff; LOG("video fast-forward %s: pacing at %s\n",ff? "on" : "ended",ff? "60 FPS" : "the frame cap"); }
+    if(ff) f=60; }
+  /* Particle vertex-buffer pool. The game keeps 1024 of them (F_8173910; [GOT+2000] -> the count in use; F_8174D48 takes
+     array[count] and count++ with no check). Effects take them every frame and give them back about 0.5 s later, so at
+     high frame rates more are in use at once, and an acid splash takes ~125 in one or two frames. At 1025 the game read
+     past the pool and crashed (F_8173AE4/F_8166D70; every crash had a count of 1026-1027). MEASURED 2026-10-29 (pool
+     logger work-profiler/snxup/mk_patch_pool.py, acid replay): peaks at a 60 cap 72-109; at 240 560 (our renderer,
+     ~100-190 FPS), 800-1040 with faster renderer variants. A guard at 768 came too late (one run went 900 -> 1025 in
+     two frames). So: over 400 in use pace at 120, over 600 at 60, back to the cap under 200. A cap of 60 or less is
+     never touched; SWR_NO_POOL_GUARD=1 = off (tests).
+     The game patch in code_011.c (2026-11-06) makes the pool 2048 and exports swr_particle_pool (g_particle_pool). It
+     also enlarges the per-frame particle staging blocks: with the game's 144 KB they overflowed into the next allocation
+     at ~1500 in use, which is why the old limits had to stay so low. With the patch: 120 FPS over 1600, 60 over 1800,
+     back to the cap under 1200 (MEASURED unguarded peaks at 240 FPS: 1636-1914; 4096 entries do not fit the game's GPU
+     memory) */
+  { static int off2=-1; if(off2<0) off2=getenv("SWR_NO_POOL_GUARD")!=NULL;
+    static int lvl; static u32 peak; u32 n=0, sz=1024;
+    if(g_particle_pool){ int v=*g_particle_pool; if(v>=1024 && v<=4096) sz=(u32)v; }
+    if(f>60 || f==0){ u64 p=*(volatile u64*)GP(164409344ull+2000); if(p && p<(1ull<<40)) n=*(volatile u32*)GP(p); }
+    if(n>4096) n=0;   /* not the pool's count (before the game made it) */
+    if(n>=256 && n>=peak+64){ peak=n; LOG("particle pool: %u of %u in use (highest so far)\n",n,sz); }
+    if(off2) n=0;
+    u32 hi= sz>=2048? sz-248 : 600, mid= sz>=2048? sz-448 : 400, lo= sz>=2048? sz-848 : 200;
+    int want= n>hi? 2 : n>mid? (lvl>1? 2 : 1) : n<lo? 0 : lvl;
+    if(want!=lvl){ lvl=want; LOG("particle pool: %u of %u in use, pacing at %s\n",n,sz,lvl==2?"60 FPS":lvl==1?"120 FPS":"the frame cap"); }
+    if(lvl==2) f=60; else if(lvl==1 && (f>120 || f==0)) f=120; }
+  /* Cinematics run at 30: the main loop sets its frame timer's target ([[GOT 0x9CBF0E8]] +64, float) to 30 and the game
+     makes a new picture every ~33 ms, give or take 2 ms. Shown the moment each arrives, they stayed on screen 29 or 37 ms
+     on a 240 Hz monitor (MEASURED, hold-0: 32-35 ms gaps) and stuttered; the Switch shows them every second 60 Hz
+     refresh. So while the target is 30 the pacers present on an exact 33.3 ms grid. Only when finished pictures are
+     shown changes. Not with the 60 FPS cutscene patch; SWR_NO_CINEMATIC_30=1 = old behaviour (tests) */
+  { static int no30=-1; if(no30<0) no30=getenv("SWR_NO_CINEMATIC_30")!=NULL;
+    static int was30; int c30=0;
+    if(!no30 && f!=0){ char b[8]; const char* e=getenv("SWR_CUTSCENES_60FPS"); (void)b;
+      if(!(e && e[0]=='1')){ u64 g=*(volatile u64*)GP(0x9CBF0E8ull); u64 t= (g && g<(1ull<<40))? *(volatile u64*)GP(g) : 0;
+        if(t && t<(1ull<<40)){ float fps; u32 v=*(volatile u32*)GP(t+64); memcpy(&fps,&v,4); c30= fps>29.0f && fps<31.0f; } } }
+    if(c30!=was30){ was30=c30; LOG("cinematic pacing: %s\n",c30? "30 FPS, even 33.3 ms frames" : "back to the frame cap"); }
+    if(c30) f=30; }
+  g_pace_fps=f; }
+
+void vi_show_buffer(u32 nvmap_id, u32 offset, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt){
+  pace_update();
+  static int trace_configured;static FILE*limiter_trace;static unsigned trace_rows;
+  if(!trace_configured){trace_configured=1;const char*path=getenv("SWR_TRACE_LIMITER");if(path&&path[0]){limiter_trace=fopen(path,"w");if(limiter_trace)fprintf(limiter_trace,"frame,thread,enter_ns,enqueued_ns,limit_begin_ns,end_ns,requested_sleep_ms,actual_sleep_ms,deadline_ns\n");}}
+  u64 trace_enter=limiter_trace?plat_ns():0,trace_enqueued=0,trace_begin=0,trace_sleep=0,trace_actual=0,trace_deadline=0;
+  extern u64 nvmap_addr_by_id(u32 id); extern int g_gl;
+  u64 a=nvmap_addr_by_id(nvmap_id); if(!a){ WARN("vi: buffer without memory (nvmap %u)\n",nvmap_id); return; }
+  a+=offset;
+  { extern int g_snxvk_on; extern void snxvk_present(u64,u32,u32,u32,u32,u32,u32); if(g_snxvk_on) snxvk_present(a,w,h,pitch,layout,bhl,fmt);
+  else if(g_gl){ extern void gpu_gl_present_buffer(u64,u32,u32,u32,u32,u32,u32); gpu_gl_present_buffer(a,w,h,pitch,layout,bhl,fmt); }
+  else {
+    pm_lock(&g_flock);
+    if(g_fw!=(int)w || g_fh!=(int)h){ free(g_frame); g_frame=malloc((size_t)w*h*4); g_fw=(int)w; g_fh=(int)h; }
+    vi_convert_cpu(a,w,h,pitch,layout,bhl,fmt,g_frame);
+    video_present_rgba(g_frame,(int)w,(int)h,(int)w);
+    pm_unlock(&g_flock);
+  } }
+  { static int once; if(!once){ once=1; if(getenv("SWR_VT")) vt_set(1); } }   /* test smooth clock w/o recording */
+  if(limiter_trace)trace_enqueued=plat_ns();
+  g_frames++; vt_frame();
+  /* fps_limit: 1 = 60, otherwise N fps */
+  /* in smooth recording the limiter has to count guest time, not real time.
+     games that tick once per frame would otherwise run sped up in the video */
+  if(g_vt_on){ u64 per= g_opt_fps>=60 && g_opt_fps<=240? 1000000000ull/(u64)g_opt_fps : 16666667ull;
+    static u64 last_g; u64 g=guest_ns(), next=last_g+per, t0=plat_ns();
+    if(last_g && g<next && next-g<per*2){ while(g<next && plat_ns()-t0<1000000000ull){ plat_sleep_ns(500000); g=guest_ns(); } }
+    g=guest_ns(); last_g= (last_g && g-last_g<2*per)? next : g; g_last_present=plat_ns(); return; }
+  {extern int gpu_gl_present_pacing(void);extern void gpu_gl_frame_consumed(void);
+    { extern int snxvk_pacing(void); if(snxvk_pacing()){ g_last_present=plat_ns(); goto limiter_finished; } }   /* native Vulkan paces before its present */
+    if(g_gl && gpu_gl_present_pacing()){
+      /* Guest RAM is no longer read for this frame before the next guest
+         update starts. The existing GL queue bounds outstanding presents.
+         (2026-10-23: skipping this wait measured no gain at 240: in heavy rooms the GL call thread is the limit) */
+      gpu_gl_frame_consumed();g_last_present=plat_ns();goto limiter_finished;
+    }
+  }
+  /* while recording keep at least the 60 cap, uncapped + per-frame logic = sped up video */
+  /* no cap (fps_limit=0): g_pace_fps is 0 unless pace_update asks for 60 or 120 (slow motion, the particle pool): the
+     presentation pacers stay off then, so this limiter does it */
+  if(g_opt_fps || g_rec_active || g_pace_fps){ int pf=g_pace_fps; u64 per= pace_period_ns(pf);
+    if(g_opt_fps>=2 && g_opt_fps<30){ static int said; if(!said){ said=1; WARN("fps_limit=%d is below 30: using 60\n",g_opt_fps); } }
+    u64 now=plat_ns(); u64 next=g_last_present+per;
+    if(limiter_trace){trace_begin=now;trace_deadline=next;}
+    if(g_last_present && now<next){if(limiter_trace)trace_sleep=next-now;plat_sleep_ns((i64)(next-now));}
+    now=plat_ns();if(limiter_trace&&trace_sleep)trace_actual=now-trace_begin;
+    g_last_present= (g_last_present && now-g_last_present<2*per)? next : now; }
+limiter_finished:
+  if(limiter_trace){extern u64 kernel_current_thread_id(void);u64 end=plat_ns();
+    fprintf(limiter_trace,"%d,%llu,%llu,%llu,%llu,%llu,%.6f,%.6f,%llu\n",g_frames,(unsigned long long)kernel_current_thread_id(),(unsigned long long)trace_enter,(unsigned long long)trace_enqueued,(unsigned long long)trace_begin,(unsigned long long)end,trace_sleep/1e6,trace_actual/1e6,(unsigned long long)trace_deadline);
+    if((++trace_rows&255)==0)fflush(limiter_trace);
+  }
+}
+
+/* ============================================================ code module */
+typedef const SwrModule* (*ModFn)(void);
+#if !defined(_WIN32)
+__attribute__((weak)) const SwrModule* swr_module_static(void);
+#else
+const SwrModule* swr_module_static(void) __attribute__((weak));
+#endif
+int g_code_tcc;
+
+static int load_code(void){
+  if(swr_module_static){ g_mod=swr_module_static(); return g_mod? 0 : -1; }
+  char p[1200];
+#if defined(_WIN32)
+  snprintf(p,sizeof p,"%s%s_code.dll",g_exedir,g_exename);
+#elif defined(__ANDROID__)
+  snprintf(p,sizeof p,"lib%s_code.so",g_exename);   /* lives in the apk's lib dir */
+#else
+  snprintf(p,sizeof p,"%s%s_code.so",g_exedir,g_exename);
+#endif
+  void* h=plat_dl_open(p);
+  if(!h){
+#if !defined(_WIN32)
+    extern char* dlerror(void); WARN("dlopen: %s\n",dlerror());
+#endif
+    WARN("Cannot find the recompiled code: %s\n",p); return -1; }
+  ModFn f=(ModFn)plat_dl_sym(h,"swr_module"); if(!f){ WARN("%s is not a SwitchRecomp module\n",p); return -1; }
+  g_code_mod=h;
+  g_particle_pool=(const volatile int*)plat_dl_sym(h,"swr_particle_pool");
+  if(g_particle_pool) LOG("code: particle pool size from the game patch\n");
+#if defined(_WIN32)
+  { /* tell gcc from tcc builds by the PE linker version (ld 2.x vs tcc 6.0). tcc code is a lot slower */
+    const u8* b=(const u8*)h; u32 lf; memcpy(&lf,b+0x3C,4); u8 mj=b[lf+24+2], mn=b[lf+24+3];
+    g_code_tcc= mj==6 && mn==0;
+    if(g_code_tcc) LOG("code: %s_code.dll was compiled with TCC. It runs several times slower than with GCC: recompile with GCC (SwitchRecomp, compiler GCC) for much better performance\n",g_exename);
+    else LOG("code: %s_code.dll compiled with %s (linker %u.%u)\n",g_exename,mj>=10? "Clang" : "GCC",mj,mn); }   /* lld writes 14.0, GNU ld 2.x */
+#endif
+  g_mod=f(); return 0; }
+
+static void build_dispatch(void){
+  g_code_lo=g_mod->code_lo; g_code_hi=g_mod->code_hi;
+  u64 n=(g_code_hi-g_code_lo)/4;
+  g_disp=calloc(n?n:1,sizeof(GuestFn));
+  for(u32 i=0;i<g_mod->nentries;i++){ u64 a=g_mod->entry_addr[i]; if(a>=g_code_lo && a<g_code_hi) g_disp[(a-g_code_lo)/4]=g_mod->entry_fn[i]; }
+  swr_interp_entry=g_mod->interp;
+}
+
+/* Diagnostic, opt-in. SWR_TRACE_HOOK=path plus either SWR_TRACE_HOOK_PTR=<guest
+   address of a function-pointer global> (hooked once the game stores a pointer
+   there) or SWR_TRACE_HOOK_PC=<pc>[,<pc>...] (hooked at startup). The dispatch
+   entry is swapped for a wrapper that records the call -- entry pc, caller lr,
+   x0..x3, six u32 at x2, four u32 at x0+SWR_TRACE_HOOK_HOFF (default 8) and the u32
+   at the register named by SWR_TRACE_HOOK_W (1, 2 or 3; default 1), both read before the
+   call), host time inside -- and then calls the original unchanged. Only CALLDYN
+   calls are seen; direct calls from generated code bypass the dispatch table.
+   Every hooked function must take pointer arguments where these reads happen. */
+#define HOOKMAX 8
+typedef struct { u64 t, ns, pc, x0, x1, x3, lr; i32 r[6]; u32 h[4], w1, tid; } HookRec;
+static HookRec* g_hk; static u32 g_hk_cap; static volatile u32 g_hk_n; static volatile u64 g_hk_total, g_hk_lost;
+static GuestFn g_hk_orig[HOOKMAX]; static u64 g_hk_pc[HOOKMAX]; static int g_hk_cnt; static i64 g_hk_hoff=8; static int g_hk_wreg=1;
+/* SWR_TRACE_HOOK_TEXHASH=1 (with the nvnTextureWriteTexels hook): once uploads to a
+   texture have been quiet for 200 ms, hash its backing store. Layout from the
+   game's texture-create helper F_8165F60: object = x0-24, width @0, height @4,
+   storage guest address @248; hashed size = width*height*4. Main thread only. */
+static int g_hk_texhash; static u64 g_hk_tex[8]; static volatile u32 g_hk_texn[8]; static volatile u64 g_hk_last; static u64 g_hk_ptr; static const char* g_hk_path; static u32 g_hk_done;
+/* Guest reads from hooked arguments must not fault: a hooked function's registers
+   are not necessarily pointers. Only read committed, readable host pages. */
+static int hook_readable(const u8* M, u64 a, u64 n){
+  if(a>(1ull<<40)) return 0;
+#ifndef _WIN32
+  (void)M; (void)n; return 1;
+#else
+  MEMORY_BASIC_INFORMATION mi; const u8* p=M+a;
+  if(!VirtualQuery(p,&mi,sizeof mi) || mi.State!=MEM_COMMIT || (mi.Protect&(PAGE_NOACCESS|PAGE_GUARD))) return 0;
+  return p+n <= (const u8*)mi.BaseAddress+mi.RegionSize;
+#endif
+}
+static u32 hook_rd32(const u8* M, u64 a){ return hook_readable(M,a,4)? *(const u32*)(M+a) : 0; }
+static void hook_wrap(CPU* RESTRICT c, u64 e){
+  u8* const M=c->mem; u64 lr=c->x[30], a0=c->x[0], a1=c->x[1], a2=c->x[2], a3=c->x[3]; u32 hv[4]={0,0,0,0}, w1=0;
+  GuestFn orig=NULL; for(int k=0;k<g_hk_cnt;k++) if(g_hk_pc[k]==e){ orig=g_hk_orig[k]; break; }
+  if(!orig){ c->pc=e; swr_interp_entry(c,e); return; }
+  if(a0) for(int k=0;k<4;k++) hv[k]=hook_rd32(M,a0+(u64)g_hk_hoff+4*k);
+  { u64 wp= g_hk_wreg==3? a3 : g_hk_wreg==2? a2 : a1; if(wp) w1=hook_rd32(M,wp); }
+  u64 t0=plat_ns(); orig(c,e); u64 t1=plat_ns();
+  if(g_hk_texhash && a0){ int k; for(k=0;k<8 && g_hk_tex[k] && g_hk_tex[k]!=a0;k++){} if(k<8){ g_hk_tex[k]=a0; g_hk_texn[k]++; } g_hk_last=t1; }
+  __atomic_fetch_add(&g_hk_total,1,__ATOMIC_RELAXED);
+  u32 i=__atomic_fetch_add(&g_hk_n,1,__ATOMIC_RELAXED);
+  if(i>=g_hk_cap){ __atomic_fetch_add(&g_hk_lost,1,__ATOMIC_RELAXED); return; }
+  HookRec* h=&g_hk[i]; h->t=t0; h->ns=t1-t0; h->pc=e; h->x0=a0; h->x1=a1; h->x3=a3; h->lr=lr; h->w1=w1;
+  for(int k=0;k<4;k++) h->h[k]=hv[k];
+  u32 tid= c->thread? (u32)((KThread*)c->thread)->id : 0;
+  for(int k=0;k<6;k++) h->r[k]= a2? (i32)hook_rd32(M,a2+4*k) : 0;
+  __atomic_store_n(&h->tid,tid|0x80000000u,__ATOMIC_RELEASE); }
+static void hook_flush(int final){
+  FILE* f=fopen(g_hk_path,"a"); if(!f) return;
+  u32 n=g_hk_n; if(n>g_hk_cap) n=g_hk_cap;
+  for(u32 i=g_hk_done;i<n;i++){ HookRec* h=&g_hk[i]; u32 tid=__atomic_load_n(&h->tid,__ATOMIC_ACQUIRE); if(!(tid&0x80000000u)){ n=i; break; }
+    fprintf(f,"%llu,%llu,%u,%llx,%llx,%llx,%llx,%llx,%d,%d,%d,%d,%d,%d,%u,%u,%u,%u,%u\n",(unsigned long long)h->t,(unsigned long long)h->ns,tid&0x7FFFFFFFu,
+      (unsigned long long)h->pc,(unsigned long long)h->lr,(unsigned long long)h->x0,(unsigned long long)h->x1,(unsigned long long)h->x3,
+      h->r[0],h->r[1],h->r[2],h->r[3],h->r[4],h->r[5],h->h[0],h->h[1],h->h[2],h->h[3],h->w1); }
+  g_hk_done=n;
+  if(final) fprintf(f,"# end: %llu calls, %llu not recorded (buffer full)\n",(unsigned long long)g_hk_total,(unsigned long long)g_hk_lost);
+  fclose(f); }
+static void hook_atexit(void){ hook_flush(1); }
+static int hook_install(u64 pc){
+  if(g_hk_cnt>=HOOKMAX || !pc || pc<g_code_lo || pc>=g_code_hi || (pc&3) || !g_disp[(pc-g_code_lo)/4]) return 0;
+  g_hk_pc[g_hk_cnt]=pc; g_hk_orig[g_hk_cnt]=g_disp[(pc-g_code_lo)/4]; g_hk_cnt++;
+  g_disp[(pc-g_code_lo)/4]=hook_wrap; return 1; }
+static void hook_thread(void* unused){ (void)unused; int ptr_done= g_hk_ptr==0;
+  for(;;){ plat_sleep_ns(20000000ull);
+    if(!ptr_done){ u64 pc=*(volatile u64*)GP(g_hk_ptr); if(pc && getenv("SWR_TRACE_HOOK_DEREF")) pc=*(volatile u64*)GP(pc);   /* GOT slot -> table entry -> function */
+      if(pc && hook_install(pc)){ ptr_done=1; LOG("hook: [%llx] = %llx, dispatch wrapped -> %s\n",(unsigned long long)g_hk_ptr,(unsigned long long)pc,g_hk_path); } }
+    if(g_hk_texhash && g_hk_last && plat_ns()-g_hk_last>200000000ull)
+      for(int k=0;k<8 && g_hk_tex[k];k++){ u32 n=g_hk_texn[k]; if(!n) continue;
+        u64 obj=g_hk_tex[k]-24; u32 w=*(u32*)GP(obj), hgt=*(u32*)GP(obj+4); u64 st=*(u64*)GP(obj+248);
+        u64 sz=(u64)w*hgt*4, h=1469598103934665603ull; const u8* d=GP(st);
+        if(st && sz && sz<=(64u<<20)) for(u64 i=0;i<sz;i++){ h^=d[i]; h*=1099511628211ull; }
+        LOG("hook: texture %llx (%ux%u, storage %llx) after %u writes: fnv64 %016llx\n",(unsigned long long)g_hk_tex[k],w,hgt,(unsigned long long)st,n,(unsigned long long)h);
+        g_hk_texn[k]-=n; }
+    { static u64 lastf; u64 now=plat_ns(); if(g_hk_n-g_hk_done>=4096 || (g_hk_n!=g_hk_done && now-lastf>2000000000ull)){ lastf=now; hook_flush(0); } } } }
+static void hook_init(void){
+  const char* p=getenv("SWR_TRACE_HOOK_PTR"), *pcs=getenv("SWR_TRACE_HOOK_PC"), *path=getenv("SWR_TRACE_HOOK");
+  if((!p && !pcs) || !path || !path[0]) return;
+  g_hk_texhash= getenv("SWR_TRACE_HOOK_TEXHASH")!=NULL;
+  { const char* o=getenv("SWR_TRACE_HOOK_HOFF"); if(o) g_hk_hoff=strtoll(o,NULL,0); o=getenv("SWR_TRACE_HOOK_W"); if(o) g_hk_wreg=atoi(o); }
+  g_hk_cap=4u<<20; g_hk=calloc(g_hk_cap,sizeof(HookRec)); if(!g_hk) return; g_hk_path=path;
+  FILE* f=fopen(path,"w"); if(f){ fprintf(f,"t_ns,inside_ns,tid,pc,lr,x0,x1,x3,r0,r1,r2,r3,r4,r5,h0,h1,h2,h3,w1\n"); fclose(f); }
+  if(pcs){ const char* q=pcs; while(*q){ char* e; u64 pc=strtoull(q,&e,16); if(e==q) break;
+      LOG("hook: pc %llx %s\n",(unsigned long long)pc,hook_install(pc)? "wrapped" : "NOT in dispatch table"); q= *e==','? e+1 : e; } }
+  if(p){ g_hk_ptr=strtoull(p,NULL,0); LOG("hook: watching guest pointer %llx\n",(unsigned long long)g_hk_ptr); }
+  atexit(hook_atexit); plat_thread(hook_thread,NULL,64*1024); }
+
+/* Diagnostic: SWR_TRACE_FRAMETIMER=1 logs Metroid Dread's frame timer (F_8085CB8)
+   about once a second: object = [[0x9CBF0E8]]; +44 frame counter, +48 dt (s),
+   +56 minimum frame time (ms), +64 target fps, +68 frame duration, +72 clamp flag. */
+static void frametimer_trace(void){
+  static int on=-1; static u64 last;
+  if(on<0) on= getenv("SWR_TRACE_FRAMETIMER")!=NULL;
+  if(!on) return;
+  u64 now=plat_ns(); if(now-last<1000000000ull) return; last=now;
+  u64 g=*(volatile u64*)GP(0x9CBF0E8ull);
+  u64 t= (g && g<(1ull<<40))? *(volatile u64*)GP(g) : 0;
+  { static int said; if(said<3){ said++; LOG("frametimer: got %llx -> %llx\n",(unsigned long long)g,(unsigned long long)t); } }
+  if(!t || t>(1ull<<40)) return;
+  float dt,fps,dur; u32 a=*(volatile u32*)GP(t+48),b=*(volatile u32*)GP(t+64),d=*(volatile u32*)GP(t+68);
+  memcpy(&dt,&a,4); memcpy(&fps,&b,4); memcpy(&dur,&d,4);
+  LOG("frametimer: obj %llx frames %u dt %.5f min_ms %lld fps %.2f dur %.5f clamp %u\n",(unsigned long long)t,*(volatile u32*)GP(t+44),dt,
+      (long long)*(volatile i64*)GP(t+56),fps,dur,(unsigned)*(volatile u8*)GP(t+72)); }
+
+/* Diagnostic (menu-state search): SWR_TRACE_MENU=FRAME,FRAME,...:PREFIX writes the first 64 KB of the game object
+   ([[GOT 0x9CBF088]]) to PREFIX-fN.bin at those frames, and logs the time scale (+1700) whenever it changes */
+static void menu_trace(void){
+  static const char* s=(const char*)1; if(s==(const char*)1) s=getenv("SWR_TRACE_MENU"); if(!s) return;
+  extern int g_frames; u64 g=*(volatile u64*)GP(0x9CBF088ull); u64 o= (g && g<(1ull<<40))? *(volatile u64*)GP(g) : 0;
+  if(!o || o>=(1ull<<40)) return;
+  { static u32 prev=0xFFFFFFFFu; u32 v=*(volatile u32*)GP(o+1700); if(v!=prev){ float f; memcpy(&f,&v,4); prev=v; LOG("menu trace: frame %d time scale %.3f\n",g_frames,f); } }
+  { static int prev=-1; int sc= *(volatile u64*)GP(o+0x220)!=0, pz=*(volatile u8*)GP(o+0x231c); int v=sc*2+pz;
+    if(v!=prev){ prev=v; LOG("menu trace: frame %d scenario %d paused %d\n",g_frames,sc,pz); } }
+  const char* pre=strchr(s,':'); if(!pre) return;
+  for(const char* p=s; p<pre;){ char* e; long f=strtol(p,&e,10); if(e==p) break;
+    if(f==g_frames){ static int done_f=-1; if(done_f!=g_frames){ done_f=g_frames; char path[600]; snprintf(path,sizeof path,"%s-f%ld.bin",pre+1,f);
+        FILE* fp=fopen(path,"wb"); if(fp){ fwrite((const void*)GP(o),1,65536,fp); fclose(fp); } } }
+    p= *e==','? e+1 : e; } }
+
+static void frametimer_poll(void){ extern void cheats_tick(void), amiibo_tick(void), assists_tick(void), prompts_tick(void); frametimer_trace(); menu_trace(); cheats_tick(); amiibo_tick(); assists_tick(); prompts_tick(); }
+
+/* menu_buttons=swap (#13): A and B exchanged while the game shows a menu, so confirm is on the bottom button and
+   back on the right one there, while jump stays where it is. In a menu = no scenario loaded yet (title, file select:
+   game object [[GOT 0x9CBF088]] +0x220 is 0) or the game is paused (+0x231C = 1: pause menu, map, options, dialogs,
+   Game Over), MEASURED over the regression route (menu2). The swap only changes while neither A nor B is held, so a
+   press never turns into the other button halfway. Called by the backends before the test replay. */
+int g_opt_menu_swap;
+<<<<<<<
+int swr_game_menu(void){   /* 1 = the game shows a menu (above); svc_hid.c's hold-to-toggle and auto-repeat stop there too */
+=======
+int swr_game_menu(void){   /* 1 = the game shows a menu (above); svc_hid.c's toggled and repeated buttons stop there too */
+>>>>>>>
+  u64 g=*(volatile u64*)GP(0x9CBF088ull); u64 o= (g && g<(1ull<<40))? *(volatile u64*)GP(g) : 0;
+  return !o || o>=(1ull<<40) || *(volatile u64*)GP(o+0x220)==0 || *(volatile u8*)GP(o+0x231c)!=0; }
+u64 swr_menu_buttons(u64 b){
+  static int active;
+  if(!g_opt_menu_swap){ active=0; return b; }
+  if(!(b&3)){ int menu=swr_game_menu();
+    if(menu!=active){ active=menu; static int said; if(said<4){ said++; LOG("input: menu buttons %s\n",menu? "swapped (menu)" : "as in the game"); } } }
+  if(active) b=(b&~3ull)|((b&1)<<1)|((b>>1)&1);
+  { extern int g_menu_swap_now; g_menu_swap_now=active; }   /* prompts.c: A and B swapped now */
+  return b; }
+
+/* a save has been loaded at least once this run (game object +0x220, the scenario, is 0 at boot, the title and file
+   select). Fast loading waits for it: with it on from boot the title stalled after its first video */
+int swr_scenario_seen(void){
+  static volatile int seen;
+  if(!seen){ u64 g=*(volatile u64*)GP(0x9CBF088ull); u64 o= (g && g<(1ull<<40))? *(volatile u64*)GP(g) : 0;
+    if(o && o<(1ull<<40) && *(volatile u64*)GP(o+0x220)!=0) seen=1; }
+  return seen; }
+
+void services_init(void){
+  extern void svc_core_init(void), svc_hid_init(void), svc_fs_init(void), svc_vi_init(void), svc_pl_init(void), svc_launcher_init(void);
+  svc_core_init(); svc_hid_init(); svc_fs_init(); svc_vi_init(); nv_init(); svc_pl_init(); svc_launcher_init();
+}
+
+/* AMD test mode (issue #68): the game's program copied next to it as "<anything> AMD test.exe" (Windows) or
+   "Metroid Dread AMD test" (Linux: the AMD-test AppImage puts it in the installed game's folder) uses the game's own
+   files (ini, saves, game code), skips the Play screen, runs Native Vulkan, and at exit (crash and errors included)
+   starts itself again with --amd-report, which packs the logs, shows the zip and opens the issue page */
+int g_amd_test;
+const char* g_amd_test_renderer = "vulkan_native";   /* this launch's renderer: launches alternate (amd_test_next.txt) */
+void amd_test_report(void){
+#if defined(_WIN32) && defined(SWR_HAVE_FRONTEND)
+  static int done; if(!g_amd_test || done++) return;
+  wchar_t self[1024], cmd[1100]; GetModuleFileNameW(NULL,self,1024); _snwprintf(cmd,1100,L"\"%ls\" --amd-report",self); cmd[1099]=0;
+  STARTUPINFOW si={sizeof si}; PROCESS_INFORMATION pi;
+  if(CreateProcessW(self,cmd,NULL,NULL,FALSE,0,NULL,NULL,&si,&pi)){ CloseHandle(pi.hProcess); CloseHandle(pi.hThread); }
+#elif defined(SWR_HAVE_FRONTEND)
+  /* may run in the crash handler: only fork, setsid, open, dup2 and exec until the new program runs */
+  static int done; if(!g_amd_test || done++) return;
+  static char self[1024]; ssize_t n=readlink("/proc/self/exe",self,sizeof self-1); if(n<=0) return; self[n]=0;
+  pid_t pid=fork();
+  if(pid==0){ setsid(); int fd=open("/dev/null",O_RDWR); if(fd>=0){ dup2(fd,0); dup2(fd,1); dup2(fd,2); }
+    execl(self,self,"--amd-report",(char*)NULL); _exit(127); }
+#endif
+}
+static void amd_env(const char* k, const char* v){
+#ifdef _WIN32
+  char b[200]; snprintf(b,sizeof b,"%s=%s",k,v); _putenv(b); SetEnvironmentVariableA(k,v);
+#else
+  setenv(k,v,1);
+#endif
+}
+
+static char g_renamed_from[256];   /* split_path: this program's own name when it uses the game's files */
+static void split_path(const char* argv0){
+  char p[1024]; strncpy(p,argv0?argv0:"",1023); p[1023]=0;
+  char* s1=strrchr(p,'/'), *s2=strrchr(p,'\\'), *s=s1>s2? s1 : s2;
+  const char* base= s? s+1 : p;
+  strncpy(g_exename,base,255); char* dot=strrchr(g_exename,'.'); if(dot && (!strcmp(dot,".exe")||!strcmp(dot,".EXE"))) *dot=0;
+#if defined(SWR_HAVE_FRONTEND)
+  { /* letters and digits only, lowercase: "AMD test", "AMD-test" and GitHub's "AMD.test" all read "amdtest" */
+    char low[256]; size_t k=0; for(size_t i=0;g_exename[i] && k<255;i++) if(isalnum((unsigned char)g_exename[i])) low[k++]=(char)tolower((unsigned char)g_exename[i]); low[k]=0;
+    if(strstr(low,"amdtest")){ g_amd_test=1; strcpy(g_exename,"Metroid Dread"); } }
+#endif
+  if(s){ s[1]=0; strncpy(g_exedir,p,1023); } else g_exedir[0]=0;
+#if defined(SWR_HAVE_FRONTEND)
+  /* a renamed copy next to the game ("Metroid-Dread-dynvi-test.exe", a test build): with no data folder of its own and the
+     game set up there, it uses the game's ini, saves and game code. Before, it set up a second copy with no saves (#68) */
+  if(!g_amd_test && strcmp(g_exename,"Metroid Dread")){
+    char own[1400], game[1400];
+    snprintf(own,sizeof own,"%s%s_data",g_exedir,g_exename);
+#ifdef _WIN32
+    snprintf(game,sizeof game,"%sMetroid Dread_data\\setup.ok",g_exedir);
+    int has_own= GetFileAttributesA(own)!=INVALID_FILE_ATTRIBUTES, has_game= GetFileAttributesA(game)!=INVALID_FILE_ATTRIBUTES;
+#else
+    snprintf(game,sizeof game,"%sMetroid Dread_data/setup.ok",g_exedir);
+    int has_own= access(own,F_OK)==0, has_game= access(game,F_OK)==0;
+#endif
+    if(!has_own && has_game){ strncpy(g_renamed_from,g_exename,255); strcpy(g_exename,"Metroid Dread"); } }
+#endif
+}
+
+int swr_main(int argc, char** argv){
+  split_path(argv[0]);
+  { int rc=cli_parse(argc,argv); if(rc) _exit(rc<0? 0 : rc); }
+#if defined(SWR_HAVE_FRONTEND)
+  if(g_amd_test){
+    for(int i=1;i<argc;i++) if(!strcmp(argv[i],"--amd-report")){ extern int fe_amd_report(const char*); fe_amd_report(g_exedir); _exit(0); }
+#ifdef _WIN32
+    char ok[1300]; snprintf(ok,sizeof ok,"%sMetroid Dread_data\\setup.ok",g_exedir);
+    if(GetFileAttributesA(ok)==INVALID_FILE_ATTRIBUTES){
+      MessageBoxA(NULL,"Put this file in your Metroid Dread folder, next to Metroid Dread.exe, and run it from there.\n\n"
+                  "(The game must have been set up once with Metroid Dread.exe.)","Metroid Dread - AMD test",MB_OK|MB_ICONINFORMATION);
+      _exit(0); }
+#else
+    char ok[1300]; snprintf(ok,sizeof ok,"%sMetroid Dread_data/setup.ok",g_exedir);
+    if(access(ok,F_OK)!=0){
+      plat_message("Set up Metroid Dread once with its AppImage (v0.5.9), then start this test again.",0,1);
+      _exit(0); }
+#endif
+    amd_env("SWR_VK_BL_LOG","1");   /* the first deswizzles, logged */
+    { /* launches alternate: Native Vulkan, then OpenGL with every GL call on the GPU thread (SWR_NO_GLQ=1: the AMD
+         OpenGL crashes are all in SwapBuffers on the separate GL thread), then Native Vulkan again */
+      char st[1300]; snprintf(st,sizeof st,"%samd_test_next.txt",g_exedir);
+      int gl=0; FILE* f=fopen(st,"r"); if(f){ char b[32]={0}; if(fgets(b,sizeof b,f)) gl= !strncmp(b,"opengl",6); fclose(f); }
+      f=fopen(st,"w"); if(f){ fputs(gl? "vulkan_native\n" : "opengl\n",f); fclose(f); }
+      if(gl){ g_amd_test_renderer="opengl"; amd_env("SWR_NO_GLQ","1"); }
+      amd_env("SWR_AMD_TEST_MODE",gl? "opengl" : "vulkan_native");   /* the report process says which */
+      LOG("AMD test build: this run tests %s\n",gl? "OpenGL with every OpenGL call on the GPU thread (SWR_NO_GLQ=1)" : "Native Vulkan"); }
+  }
+#endif
+  if(g_renamed_from[0]) LOG("files: this program (%s) uses Metroid Dread's settings, saves and game code\n",g_renamed_from);
+  char ini[1400];
+  snprintf(ini,sizeof ini,"%s%s.ini",g_exedir,g_exename);
+  { /* one copy per install: two would share the saves (a double click on a Linux desktop icon starts two). An update's
+       restart overlaps the old process for a moment, so the lock is tried for 3 s. The system frees it at exit, crash included */
+    int got=0;
+#ifdef _WIN32
+    char name[300]="Local\\SwitchRecompGame"; u32 hash=2166136261u; for(const char* c=g_exedir;*c;c++) hash=(hash^(u8)*c)*16777619u; snprintf(name+strlen(name),32,"%08x",hash);
+    for(int k=0;k<30 && !got;k++){ HANDLE h=CreateMutexA(NULL,TRUE,name); if(h && GetLastError()!=ERROR_ALREADY_EXISTS) got=1; else { if(h) CloseHandle(h); plat_sleep_ns(100000000); } }
+#else
+    char lk[1300]; snprintf(lk,sizeof lk,"%s%s.lock",g_exedir,g_exename); int fd=open(lk,O_CREAT|O_RDWR|O_CLOEXEC,0644);
+    for(int k=0;k<30 && !got && fd>=0;k++){ if(!flock(fd,LOCK_EX|LOCK_NB)) got=1; else plat_sleep_ns(100000000); }
+    if(fd<0) got=1;
+#endif
+    if(!got){ fprintf(stderr,"%s is already running.\n",g_exename); _exit(0); } }   /* no log: it would replace the running copy's */
+  pm_init(&g_setq_lock); g_setq_init=1;
+#if defined(SWR_HAVE_FRONTEND)
+  { /* Play screen / first-run setup in the game window (dread_ui/fe.cpp; on Linux its own window); returns 0 = start the game, 1 = quit */
+    extern int backend_frontend(int argc, char** argv, const char* exedir, const char* exename);
+#ifdef _WIN32
+    if(backend_frontend(argc,argv,g_exedir,g_exename)){ log_flush(); fflush(NULL); TerminateProcess(GetCurrentProcess(),0); } }
+#else
+    if(backend_frontend(argc,argv,g_exedir,g_exename)){ log_flush(); fflush(NULL); _exit(0); } }
+#endif
+#endif
+  ini_open(ini);
+  { /* the [Launcher] choices the game reads as switches, as the Play screen (fe.cpp) sets them: also when the game starts
+       without the Play screen (Linux, a shortcut or script straight to the game), so loading screens and cutscenes run at
+       the frame rate however it was started. A switch already in the environment (tests, a launch script) is left as it is */
+    static const char* const L[][3]={{"wait_for_shaders","SWR_SYNC_SHADERS","1"},{"loading_60fps","SWR_LOADING_60","1"},{"cutscenes_60fps","SWR_CUTSCENES_60FPS","1"}};
+    if((!getenv("SWR_TEST_SCRIPT") && !getenv("SWR_TEST_EXIT_FRAME")) || getenv("SWR_TEST_LAUNCHER"))   /* SWR_TEST_LAUNCHER=1: tests that start like a player */
+      for(int i=0;i<3;i++) if(!getenv(L[i][1]) && atoi(ini_get(L[i][0],L[i][2]))) env_switch(L[i][1],1); }
+  /* settings from the command line were applied with the saved ones (ini_open, cli_apply); the rest are test options */
+  for(int i=1;i<argc;i++){ if(!strcmp(argv[i],"-v")) g_verbose=2; else if(!strncmp(argv[i],"--",2) && strchr(argv[i],'=')){ char k[256]; const char* opt=argv[i]+2; const char* e=strchr(opt,'='); size_t key_len=(size_t)(e-opt); if(key_len>=sizeof k) continue; memcpy(k,opt,key_len); k[key_len]=0; const char* value=e+1; if(!cli_flag(ini_norm(k))) backend_ini(k,value); } }
+  for(int i=0;i<g_cli_n;i++) LOG("settings: %s=%s for this launch (saved: %s)\n",g_cli_k[i],g_cli_v[i],ini_saved(g_cli_k[i],"default"));
+#ifdef _WIN32
+  { /* AMD graphics: Native Vulkan, unless the player chose OpenGL or Vulkan output anyway (the Play screen and the menu
+       write amd_opengl=1 with that choice). Test runs keep their renderer unless they start like a player */
+    extern int g_snxvk_want; extern int backend_gpu_amd(void);
+    int test= (getenv("SWR_TEST_SCRIPT") || getenv("SWR_TEST_EXIT_FRAME")) && !getenv("SWR_TEST_LAUNCHER");
+    if(!g_amd_test && !test && !g_snxvk_want && !cli_get("renderer") && !getenv("SWR_AMD_OPENGL") && strcmp(ini_get("amd_opengl","0"),"1") && backend_gpu_amd()){
+      backend_ini("renderer","vulkan_native");
+      LOG("renderer: AMD graphics card: Native Vulkan (OpenGL crashes in AMD's driver on many PCs; choosing OpenGL on the Play screen uses it anyway)\n"); } }
+#endif
+  snprintf(g_datadir,sizeof g_datadir,"%s%s_data/",g_exedir,g_exename);
+  snprintf(g_hints_path,sizeof g_hints_path,"%s%s.hints",g_exedir,g_exename);
+  pm_init(&g_hint_lock); pm_init(&g_flock);
+  plat_install_crash_handler();
+  g_t0=plat_ns(); g_t0_ticks=plat_ticks_raw();
+  g_present_pacing_candidate=!getenv("SWR_NO_PRESENT_PACING")&&(getenv("SWR_PRESENT_PACING")!=NULL||!strcmp(g_exename,"Metroid Dread"));
+  LOG("%s (recompiled; SwitchRecomp runtime by MZ Labs)\n",g_exename); LOG("settings: startup fps_limit=%d, forced_vsync=%d\n",g_opt_fps,g_opt_vsync);
+  if(load_code()) fatal("Could not load the game's recompiled code.");
+  if(g_mod->abi!=1) fatal("The recompiled code is from another SwitchRecomp version.");
+  g_title_id=g_mod->title_id;
+  mem_init(); kernel_init(); build_dispatch(); hook_init();
+  if(g_mod->init) g_mod->init(&g_rtapi);
+  load_hints();
+  if(loader_load()) fatal("Could not load the game executables from %sexefs/",g_datadir);
+  { extern void cheats_init(void); cheats_init(); }   /* cheats.c: <game>_data/cheats/*.txt */
+  { extern void amiibo_init(void); amiibo_init(); }   /* amiibo.c: <game>_data/amiibo/*.bin */
+  { /* npdm SystemResourceSize; newer SDKs only init their VM allocator when > 0 */
+    extern u64 g_sysres_size; char q[1200]; snprintf(q,sizeof q,"%sexefs/main.npdm",g_datadir); FILE* f=fopen(q,"rb");
+    if(f){ u8 h[0x20]; if(fread(h,1,0x20,f)==0x20 && !memcmp(h,"META",4)){ u32 v; memcpy(&v,h+0x14,4); g_sysres_size=v; } fclose(f); }
+    LOG("npdm: system resource %.1f MB\n",g_sysres_size/1048576.0); }
+  services_init(); romfs_init(); gpu_init(); { extern void snxvk_gpu_init(void); snxvk_gpu_init(); }
+  video_init(g_mod->title? g_mod->title : g_exename);
+  { extern void plat_prof_start(int); if(g_opt_prof){ plat_prof_start(0); LOG("profile: active (profile.txt every 10 s)\n"); } }
+  kernel_run_main(g_mod->mods[0].base+g_mod->mods[0].text_off,g_mod->main_stack?g_mod->main_stack:0x100000,(int)g_mod->main_prio,(int)g_mod->main_core);
+  plat_thread_diag_start();
+  /* 60Hz frontend loop */
+  u64 next=plat_ns(); int tick=0;
+  while(!g_quit){
+    video_poll(); hid_update(); vsync_tick_vt(); frametimer_poll(); ff_poll(); settings_test_hook(); rando_test_hook(); settings_drain();
+    if(tick%60==0) ini_poll();
+    { extern void kernel_heal_mutexes(void); kernel_heal_mutexes(); }
+    /* bail out of the slow clock if nothing was presented for 3s */
+    { static int lf=-1, still; if(g_vt_on){ if(g_frames!=lf){ lf=g_frames; still=0; } else if(++still==180){ vt_set(0); WARN("smooth recording: the game stopped presenting images; back to the normal clock (recording continues)\n"); } } else { lf=-1; still=0; } }
+    frontend_frame();
+    if(++tick%300==0) save_hints();
+    game_fxaa_sync();
+    { extern void snxvk_tick(int); snxvk_tick(tick); }   /* native Vulkan: saves its pipeline cache every 5 s */
+    /* dump thread states to threads.txt every 15s, useful when something hangs */
+    if(tick%900==0){ extern __thread FILE* g_log_redirect; extern void kernel_dump_threads(void); char p[1200]; snprintf(p,sizeof p,"%sthreads.txt",g_exedir);
+      FILE* f=fopen(p,"w"); if(f){ fprintf(f,"second %d, frames %d\n",tick/60,g_frames); g_log_redirect=f; kernel_dump_threads(); g_log_redirect=NULL; fclose(f); } }
+    /* auto diag only with diag=1, F5 always works */
+    { extern int g_opt_diag; if(g_opt_diag && (tick==60*20 || tick==60*40)){ extern void gpu_gl_dump_rts(void); gpu_gl_dump_rts(); } }
+    { static int at=-2; if(at==-2){ const char* e=getenv("SWR_DUMP_RTS_AT_FRAME"); at= e? atoi(e) : -1; }   /* test only: dump render targets once at this guest frame */
+      if(at>0 && g_frames>=at){ at=-1; extern void gpu_gl_dump_rts(void); gpu_gl_dump_rts(); } }
+    { static int last_frames=-1, still=0, dumps=0; if(g_frames!=last_frames){ last_frames=g_frames; still=0; }
+      else if(++still==60*15 && dumps<4){ dumps++; still=0; extern void kernel_dump_threads(void);
+        LOG("warning: %d s without a new image (frames=%d, GPU submits=%llu)\n",15,g_frames,(unsigned long long)g_gpu_submits); kernel_dump_threads(); } }
+    next+=16666667ull; u64 now=plat_ns();
+    /* Above 60 FPS the controller is also read every ~4 ms in between (the console reads its pads at ~200 Hz): read at
+       60 Hz only, a 240 FPS game saw the same input for four frames (GitHub #20). SWR_INPUT_60HZ=1 = old (tests) */
+    { static int in60=-1; if(in60<0) in60=getenv("SWR_INPUT_60HZ")!=NULL;
+      if(!in60 && (g_opt_fps==0 || g_opt_fps>60)) while(next>now+4500000ull){ plat_sleep_ns(4000000); video_poll(); hid_update(); now=plat_ns(); } }
+    if(next>now) plat_sleep_ns((i64)(next-now)); else if(now-next>100000000ull) next=now;
+  }
+  { extern void rumble_stop_all(void); rumble_stop_all(); }   /* the pad keeps its last rumble otherwise (#93) */
+  save_hints(); { extern void gpu_gl_rec_finish(void); gpu_gl_rec_finish(); } { extern void snxvk_exit(void); snxvk_exit(); } LOG("Exit.\n"); log_flush(); fflush(NULL);
+  amd_test_report();
+  { extern void game_restart_on_exit(void); game_restart_on_exit(); }   /* the in-game menu's Randovania RESTART */
+  { extern void launcher_on_exit(void); launcher_on_exit(); }
+#if defined(_WIN32)
+  TerminateProcess(GetCurrentProcess(),0);   /* don't join the guest threads */
+#endif
+  _exit(0);
+}
+
+#if !defined(_WIN32)
+#include <dlfcn.h>
+
+int dladdr_name(void* pc, char* out, int n){ Dl_info i; if(dladdr(pc,&i) && i.dli_sname){ snprintf(out,n,"%s+%lx",i.dli_sname,(unsigned long)((u8*)pc-(u8*)i.dli_saddr)); return 1; } return 0; }
+#endif
+
+/* ============================================================ audio renderer */
+/* RequestUpdate status and 240-sample PCM output for each renderer frame. */
+
+/* RequestUpdate layout as in yuzu's InfoUpdater.
+   header (in and out): revision, behaviour, memory_pools, voices, voice_resources, effects, mixes, sinks,
+   performance, splitter, render_info, pad[4], total. */
+int audren_update(SvcObj* o, IpcCtx* c){
+  u64 ia,is,oa,os; buf_in(c,0,&ia,&is); buf_out(c,0,&oa,&os);
+  if(!ia || !oa || is<0x40) return 0;
+  u8* in=GP(ia); u8* out=GP(oa);
+  u32 ih[16]; memcpy(ih,in,64);
+  u64 required=64;
+  for(int k=1;k<=10;k++)required+=(u64)ih[k];
+  if(required>is || ih[3]%0x170 || ih[4]%0x70 || ih[2]%0x20 || ih[7]%0x140){
+    WARN("audren: malformed update layout\n");return RC(153,4);
+  }
+  u32 rev=ih[0]; int revn=(int)((rev>>24)&0xFF)-'0'; if(revn<0) revn=0;
+  u32 behav=ih[1], mp=ih[2], vo=ih[3], vr=ih[4], ef=ih[5];
+  u32 npools=mp/0x20, nvoices=vo/0x170, neff=ef/0xC0, nsinks=ih[7]/0x140;
+  u8* p=in+0x40+behav;
+  u8* pools_in=p; p+=mp; p+=vr; u8* voices_in=p; p+=vo; u8* eff_in=p;
+  int eff_v2 = revn>=9;
+  u32 o_mp=npools*0x10, o_vo=nvoices*0x10, o_ef=neff*(eff_v2? 0x90 : 0x10), o_sk=nsinks*0x20, o_pf=0x10, o_bh=0xB0, o_ri= revn>=5? 0x10 : 0;
+  u32 oh[16]; memset(oh,0,sizeof oh);
+  oh[0]=rev; oh[1]=o_bh; oh[2]=o_mp; oh[3]=o_vo; oh[4]=0; oh[5]=o_ef; oh[6]=0; oh[7]=o_sk; oh[8]=o_pf; oh[9]=0; oh[10]=o_ri;
+  oh[15]=0x40+o_mp+o_vo+o_ef+o_sk+o_pf+o_bh+o_ri;
+  if(oh[15]>os){ WARN("audren: output buffer too small (%u > %llu)\n",oh[15],(unsigned long long)os); return RC(153,4); }
+  static int said; if(!said){ said=1; LOG("audren: REV%d, %u pools, %u voices, %u effects, %u sinks\n",revn,npools,nvoices,neff,nsinks); }
+  memset(out,0,oh[15]); memcpy(out,oh,64);
+  u8* q=out+0x40;
+  /* pools: RequestAttach(4)->Attached(5), RequestDetach(2)->Detached(3) */
+  for(u32 i=0;i<npools;i++){ u32 st; memcpy(&st,pools_in+i*0x20+0x10,4);
+    u32 ns= st==4? 5 : st==2? 3 : st; memcpy(q+i*0x10,&ns,4); }
+  q+=o_mp;
+  extern void audio_render(SvcObj*,const u32*,const u8*,u64,const u8*,u32,u8*);
+  audio_render(o,ih,in,is,voices_in,nvoices,q);
+  q+=o_vo;
+  /* effects: Enabled(3) / Disabled(4) */
+  for(u32 i=0;i<neff;i++){ u8 en=eff_in[i*0xC0+2]; q[i*(eff_v2?0x90:0x10)]= en? 3 : 4; }
+  q+=o_ef; q+=o_sk; q+=o_pf; q+=o_bh;
+  if(o_ri){ u64 frames=o->u[5]++; memcpy(q,&frames,8); }
+  return 0;
+}
+
+/* pl:u shared fonts. We don't ship Nintendo's: use GAME_data/fonts/<Name>.bfttf|.ttf if there,
+   else a system ttf (Arial, Segoe UI, DejaVu) wrapped in BFTTF. */
+static const char* g_font_names[6]={"FontStandard","FontChineseSimplified","FontExtendedChineseSimplified","FontChineseTraditional","FontKorean","FontNintendoExtended"};
+static u32 g_font_off[6], g_font_size[6]; static int g_fonts_ready;
+
+static u8* read_file_all(const char* path, u64* size){
+  FILE* f=fopen(path,"rb"); if(!f) return NULL; fseek(f,0,SEEK_END); long n=ftell(f); fseek(f,0,SEEK_SET);
+  if(n<=0){ fclose(f); return NULL; } u8* d=malloc((size_t)n+4); memset(d+n,0,4); if(fread(d,1,(size_t)n,f)!=(size_t)n){ fclose(f); free(d); return NULL; } fclose(f); *size=(u64)n; return d; }
+
+static u32 bswap32_(u32 v){ return (v>>24)|((v>>8)&0xFF00)|((v<<8)&0xFF0000)|(v<<24); }
+
+static u8* font_fallback(u64* size){
+  const char* cands[8]; int n=0; char w1[512], w2[512], w3[512];
+#if defined(_WIN32)
+  const char* wd=getenv("WINDIR"); if(!wd) wd="C:\\Windows";
+  snprintf(w1,sizeof w1,"%s\\Fonts\\arial.ttf",wd); snprintf(w2,sizeof w2,"%s\\Fonts\\segoeui.ttf",wd); snprintf(w3,sizeof w3,"%s\\Fonts\\tahoma.ttf",wd);
+  cands[n++]=w1; cands[n++]=w2; cands[n++]=w3;
+#else
+  (void)w1; (void)w2; (void)w3;
+  cands[n++]="/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"; cands[n++]="/usr/share/fonts/TTF/DejaVuSans.ttf"; cands[n++]="/usr/share/fonts/truetype/freefont/FreeSans.ttf";
+#endif
+  for(int i=0;i<n;i++){ u8* d=read_file_all(cands[i],size); if(d){ LOG("pl: system font -> %s\n",cands[i]); return d; } }
+  return NULL; }
+
+static void fonts_fill(u8* shm, u64 cap){
+  if(g_fonts_ready) return; g_fonts_ready=1;
+  const u32 RESULT=0x7f9a0218u, MAGIC=0x36f81a1eu; u32 key=bswap32_(RESULT^MAGIC);
+  u64 off=0; u8* fb=NULL; u64 fbs=0; u32 fb_off=0, fb_size=0;
+  for(int i=0;i<6;i++){
+    char p[1200]; u64 sz=0; u8* d=NULL; int is_bfttf=0;
+    snprintf(p,sizeof p,"%sfonts/%s.bfttf",g_datadir,g_font_names[i]); d=read_file_all(p,&sz); if(d) is_bfttf=1;
+    if(!d){ snprintf(p,sizeof p,"%sfonts/%s.ttf",g_datadir,g_font_names[i]); d=read_file_all(p,&sz); }
+    if(!d){ /* one fallback font for every slot */
+      if(fb_size){ g_font_off[i]=fb_off; g_font_size[i]=fb_size; continue; }
+      if(!fb) fb=font_fallback(&fbs); if(!fb){ WARN("pl: no TTF font found; system text will not be shown\n"); return; }
+      d=fb; sz=fbs; }
+    else LOG("pl: %s <- %s\n",g_font_names[i],p);
+    u64 words=(sz+3)/4;
+    if(off+8+words*4>cap){ WARN("pl: font %s does not fit\n",g_font_names[i]); if(d!=fb) free(d); continue; }
+    u32 h0=bswap32_(MAGIC), h1=bswap32_((u32)(words*4))^key; memcpy(shm+off,&h0,4); memcpy(shm+off+4,&h1,4);
+    if(is_bfttf){ /* bfttf -> decrypt, shmem holds plain ttf */
+      u32 w0, w1; memcpy(&w0,d,4); memcpy(&w1,d+4,4); u32 k2=w0^RESULT; u32 tsz=bswap32_(w1^k2); if(tsz>sz-8) tsz=(u32)(sz-8);
+      for(u64 k=0;k+8<sz;k+=4){ u32 w; memcpy(&w,d+8+k,4); w=bswap32_(w^k2); memcpy(shm+off+8+k,&w,4); }
+      g_font_off[i]=(u32)off+8; g_font_size[i]=tsz; }
+    else { memcpy(shm+off+8,d,sz); g_font_off[i]=(u32)off+8; g_font_size[i]=(u32)sz; }
+    if(d==fb){ fb_off=g_font_off[i]; fb_size=g_font_size[i]; }
+    off=(off+8+words*4+0xF)&~0xFull;
+    if(d!=fb) free(d);
+  }
+  if(fb) free(fb);
+}
+
+static int pl_disp(SvcObj* o, IpcCtx* c){
+  static KShmem* shm; extern KShmem* kshmem_new(u64,const char*); extern u8* kshmem_ptr(KShmem*);
+  if(!shm){ shm=kshmem_new(0x1100000,"font"); kobj_ref(&shm->o); fonts_fill(kshmem_ptr(shm),0x1100000); }
+  u32 id=in32(c,0); if(id>5) id=0;
+  switch(c->cmd){
+    case 0: return 0;                                                       /* RequestLoad */
+    case 1: out32(c,1); return 0;                                           /* GetLoadState: loaded */
+    case 2: out32(c,g_font_size[id]); return 0;                             /* GetSize */
+    case 3: out32(c,g_font_off[id]); return 0;                              /* GetSharedMemoryAddressOffset */
+    case 4: out_copy_h(c,h_new(&shm->o)); return 0;
+    case 5: case 6: {                                                       /* GetSharedFontInOrderOfPriority */
+      u64 a0,s0,a1,s1,a2,s2; buf_out(c,0,&a0,&s0); buf_out(c,1,&a1,&s1); buf_out(c,2,&a2,&s2);
+      u32 n=6; for(u32 i=0;i<n;i++){ if(a0 && (i+1)*4<=s0) gw32(a0+i*4,i); if(a1 && (i+1)*4<=s1) gw32(a1+i*4,g_font_off[i]); if(a2 && (i+1)*4<=s2) gw32(a2+i*4,g_font_size[i]); }
+      out8(c,1); c->out_size=4; out32(c,n); return 0; }
+  }
+  return stub_ok(o,c); }
+
+static SvcObj* new_pl(void){ return svcobj_new("pl:u",pl_disp,0); }
+
+void svc_pl_init(void){ svc_register("pl:u",new_pl); svc_register("pl:s",new_pl); }
