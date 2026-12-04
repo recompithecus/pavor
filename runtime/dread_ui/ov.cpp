@@ -111,13 +111,16 @@ void opt_row(const char* key) {
         for (int i = 0; i < (int)o->choices.size(); i++) { items.push_back(o->choices[i].label); if (cur == o->choices[i].value) idx = i; }
         if (row_choice(id.c_str(), o->label, &idx, items, tag)) commit(o->choices[idx].value); break; }
     default: {
-        float v = (float)atof(cur.c_str());
+        bool empty = o->empty_label && cur.empty();
+        float v = empty ? o->lo : (float)atof(cur.c_str());
         std::string t = o->type == OPT_INT ? fmt("%d", (int)lroundf(v)) : fmt("%.2f", v);
         if (!strcmp(key, "resolution")) { bool d = val("docked") == "1"; std::string a = val("aspect"); t = res_text(v, d, a.c_str()); }
         if (!strcmp(key, "mouse_sensitivity")) t = fmt("%d%%", (int)lroundf(v));
         if (!strcmp(key, "volume") || !strcmp(key, "music_volume") || !strcmp(key, "fanfare_volume") || !strcmp(key, "ambience_volume") || !strcmp(key, "effects_volume") || !strcmp(key, "rumble")) t = (int)v == 0 ? "Off" : fmt("%d%%", (int)lroundf(v));
-        if (!strcmp(key, "stick_deadzone")) t = fmt("%d%%", (int)(v * 100 / 32767));
-        if (row_slider(id.c_str(), o->label, &v, o->lo, o->hi, o->step, t.c_str(), tag)) commit(o->type == OPT_INT ? fmt("%d", (int)lroundf(v)) : fmt("%g", roundf(v * 100) / 100));
+        if (!strcmp(key, "stick_deadzone") || !strcmp(key, "stick_deadzone_right")) t = fmt("%d%%", (int)(v * 100 / 32767));
+        if (empty) t = o->empty_label;
+        if (row_slider(id.c_str(), o->label, &v, o->lo, o->hi, o->step, t.c_str(), tag))
+            commit(o->empty_label && v <= o->lo ? "" : o->type == OPT_INT ? fmt("%d", (int)lroundf(v)) : fmt("%g", roundf(v * 100) / 100));
     } }
 }
 
@@ -173,9 +176,13 @@ void tab_content(int t) {
     case 3: section("SOUND"); opt_row("volume"); opt_row("audio_channels"); opt_row("audio_surround_downmix");
             section("MIX"); opt_row("music_volume"); opt_row("fanfare_volume"); opt_row("ambience_volume"); opt_row("effects_volume"); break;
     case 4: section("CONTROLLER"); opt_row("controller_api"); opt_row("button_icons"); opt_row("live_button_icons"); opt_row("menu_buttons"); opt_row("menu_shortcut");
-            section("STICKS"); opt_row("stick_deadzone"); opt_row("stick_sensitivity"); opt_row("stick_snapback"); opt_row("dpad_movement");
+            section("STICKS"); opt_row("stick_deadzone"); opt_row("stick_sensitivity"); opt_row("stick_deadzone_right"); opt_row("stick_sensitivity_right"); opt_row("stick_snapback"); opt_row("dpad_movement");
             section("RUMBLE"); opt_row("rumble"); opt_row("hd_rumble"); opt_row("deck_trackpad_rumble");
             section("MOUSE"); opt_row("mouse_aim"); if (val("mouse_aim") == "1") { opt_row("mouse_aim_toggle"); opt_row("mouse_sensitivity"); }
+            section("HOLD TO TOGGLE"); { std::string l = val("toggle_buttons"); if (row_button_list("##o_tg", l)) change("toggle_buttons", l); }
+            help_text("On: one press holds the button down, the next lets it go. Opening a menu lets go of it.");
+            section("AUTO-REPEAT"); { std::string l = val("auto_repeat_buttons"); if (row_button_list("##o_ar", l)) change("auto_repeat_buttons", l); } opt_row("auto_repeat_rate");
+            help_text("On: while held, the button is pressed again and again, for prompts that ask for fast presses. With hold to toggle on too, one press starts it and the next stops it. It stops while a menu is open.");
             help_text("Controller buttons, keyboard keys, mouse buttons and menu navigation are set on the Play screen's Controls page."); break;
     case 5: { int nb = 0, nf = 0;   // built-in ones come first in the list
         section("DAMAGE"); opt_row("damage_taken");
@@ -262,7 +269,7 @@ void draw_menu(float W, float H, double t) {
 void snapshot_settings() {   // main thread
     Lock l; g_q.vals.clear();
     for (auto& o : options()) g_q.vals[o.key] = settings_get(o.key, o.def);
-    for (const char* k : {"launcher_bindings", "launcher_nav", "launcher_prompts", "renderer", "controller_map"}) g_q.vals[k] = settings_get(k, "");
+    for (const char* k : {"launcher_bindings", "launcher_nav", "launcher_prompts", "renderer", "controller_map", "toggle_buttons", "auto_repeat_buttons"}) g_q.vals[k] = settings_get(k, "");
     bindings_from_string(settings_get("launcher_bindings", "1,0,6,7,10"), g_q.bind);
     g_q.nav_on = strcmp(settings_get("launcher_nav", "1"), "0") != 0; g_q.prompts = prompt_style_from(settings_get("launcher_prompts", "auto"));
     g_q.renderer = settings_get("renderer", "opengl");
