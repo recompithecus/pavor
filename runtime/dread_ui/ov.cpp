@@ -172,7 +172,7 @@ void tab_content(int t) {
                                                    : fmt("Put amiibo dumps (.bin) in %s", amiibo_dir()).c_str()); }
             section("STARTUP"); opt_row("skip_launcher");   // #83: on a Steam Deck there is no Shift to get back to the Play screen
             help_text(val("skip_launcher") == "1" ? "The next start goes straight to the game. Turn this off to see the Play screen (updates, rebuilds, all settings) again."
-                                                  : "The next start opens the Play screen (updates, rebuilds, all settings)."); break;
+                                                  : "The next start opens the Play screen (updates, rebuilds, all settings)."); opt_row("continue"); break;
     case 3: section("SOUND"); opt_row("volume"); opt_row("audio_channels"); opt_row("audio_surround_downmix");
             section("MIX"); opt_row("music_volume"); opt_row("fanfare_volume"); opt_row("ambience_volume"); opt_row("effects_volume"); break;
     case 4: section("CONTROLLER"); opt_row("controller_api"); opt_row("button_icons"); opt_row("live_button_icons"); opt_row("menu_buttons"); opt_row("menu_shortcut");
