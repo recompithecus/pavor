@@ -58,6 +58,7 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static Req *g_pending;              /* reads waiting for a frame, in arrival order */
 static Req *g_done, **g_done_tail = &g_done;   /* reads done, in order, for the server thread to answer */
 static Req *g_hold;                 /* game thread only: done reads the lock was too busy to hand over */
+static uint32_t g_stat[1000]; static uint64_t g_stat_frame; static int g_stat_ready;   /* CHK_SOCKET_STATS */
 
 /* ---------------------------------------------------------------- clients (server thread only) */
 typedef struct {
@@ -260,6 +261,11 @@ static void *server(void *u) {
       else if (idx[k] == -2) { char t[64]; while (read(g_wake[0], t, sizeof t) > 0) {}
         pthread_mutex_lock(&g_lock); Req *d = g_done; g_done = NULL; g_done_tail = &g_done; pthread_mutex_unlock(&g_lock);
         while (d) { Req *n = d->next; send_read(d); free(d->data); free(d); d = n; }
+        if (__atomic_load_n(&g_stat_ready, __ATOMIC_ACQUIRE)) { uint32_t *w = g_stat;
+          for (int a = 1; a < 1000; a++) { uint32_t x = w[a]; int b = a; while (b && w[b - 1] > x) { w[b] = w[b - 1]; b--; } w[b] = x; }
+          fprintf(stderr, "chk_socket: read service over 1000 frames (to frame %llu): median %.1f us, max %.1f us\n",
+                  (unsigned long long)g_stat_frame, (w[499] + w[500]) / 2e3, w[999] / 1e3);
+          __atomic_store_n(&g_stat_ready, 0, __ATOMIC_RELEASE); }
         for (int i = 0; i < MAX_CLIENTS; i++) if (g_cl[i].fd >= 0) cl_flush(i); }
       else { int i = idx[k];
         if (p[k].revents & (POLLERR | POLLHUP | POLLNVAL)) { if (!(p[k].revents & POLLIN)) { cl_drop(i); continue; } }
@@ -317,6 +323,11 @@ void chk_frame(const struct chk_frame_info *f) {
     for (Req *r = q; r; r = r->next) { size_t off = 0;
       for (uint32_t k = 0; k < r->n; k++) { r->rc[k] = chk_guest_read(r->addr[k], r->data + off, r->len[k]); off += r->len[k]; } }
     uint64_t cost = now_ns() - t0;
+    static int stats = -1; if (stats < 0) stats = getenv("CHK_SOCKET_STATS") != NULL;
+    if (stats) {   /* CHK_SOCKET_STATS=1: the read service time per frame that had reads; the server thread logs it */
+      static uint32_t v[1000]; static int n; v[n++] = cost > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)cost;
+      if (n == 1000) { n = 0; if (!__atomic_load_n(&g_stat_ready, __ATOMIC_ACQUIRE)) {
+        memcpy(g_stat, v, sizeof v); g_stat_frame = f->frame; __atomic_store_n(&g_stat_ready, 1, __ATOMIC_RELEASE); } } }
     for (Req *r = q; r; r = r->next) { r->frame = f->frame; r->time_ns = f->time_ns; r->psl = f->presents_since_last; r->cost_ns = cost; }
     if (!pthread_mutex_trylock(&g_lock)) { hand_over(q); pthread_mutex_unlock(&g_lock); wake = 1; }
     else g_hold = q; }

@@ -120,4 +120,11 @@ void companion_frame(void){
   struct chk_frame_info i; i.struct_size=sizeof i; i.paused=0; i.frame=fr; i.time_ns=plat_ns();
   i.presents_since_last= g_chk_last_frame==(u64)-1? 0 : fr-g_chk_last_frame;
   g_chk_last_frame=fr;
-  g_chk_frame(&i); }
+  /* SWR_COMPANION_STATS=1: the time of each chk_frame call, logged as median and max per 1,000 calls */
+  static int stats=-1; if(stats<0) stats= getenv("SWR_COMPANION_STATS")!=NULL;
+  if(!stats){ g_chk_frame(&i); return; }
+  static u32 ns[1000]; static int n;
+  u64 t0=plat_ns(); g_chk_frame(&i); u64 d=plat_ns()-t0; ns[n++]= d>0xFFFFFFFFull? 0xFFFFFFFFu : (u32)d;
+  if(n==1000){ n=0; u32 v[1000]; memcpy(v,ns,sizeof v);
+    for(int a=1;a<1000;a++){ u32 x=v[a]; int b=a; while(b && v[b-1]>x){ v[b]=v[b-1]; b--; } v[b]=x; }
+    LOG("companion: chk_frame over 1000 frames (to frame %llu): median %.1f us, max %.1f us\n",(unsigned long long)fr,(v[499]+v[500])/2e3,v[999]/1e3); } }
