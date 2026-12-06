@@ -354,7 +354,9 @@ int chk_module_load(const struct chk_runtime_info *info) {
     sock_umask = 0177;
   } else {
     where = x && x[0] == '/' ? "the module's folder (XDG_RUNTIME_DIR is not writable)" : "the module's folder (XDG_RUNTIME_DIR is not set)";
-    Dl_info dl; if (!dladdr((void *)chk_module_load, &dl) || !dl.dli_fname || !strchr(dl.dli_fname, '/')) { fprintf(stderr, "chk_socket: cannot tell the module's folder: no socket\n"); return 3; }
+    Dl_info dl; if (!dladdr((void *)fail, &dl) || !dl.dli_fname || !strchr(dl.dli_fname, '/')) { fprintf(stderr, "chk_socket: cannot tell the module's folder: no socket\n"); return 3; }
+    /* (a static function of this module: a global like chk_module_load resolves to the runtime's own weak default,
+       and dladdr would name the program) */
     k = snprintf(dir, sizeof dir, "%s", dl.dli_fname); if (k < 0 || (size_t)k >= sizeof dir) return 4;
     *strrchr(dir, '/') = 0;
     char cwd[4096]; size_t cl;   /* an absolute folder under the working folder: relative to it, shorter */
