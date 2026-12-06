@@ -7,8 +7,9 @@
    Install: build it (companion/build.sh) and copy chk_socket.so into <data root>/companion/. The runtime loads it
    only when that folder exists. The wire contract is in the companion-hook contract (draft 0).
 
-   - Socket: $XDG_RUNTIME_DIR/<runtime name>/<title id>.sock, folder 0700, socket 0600. No TCP, no /tmp fallback:
-     without XDG_RUNTIME_DIR the module refuses to load.
+   - Socket: $XDG_RUNTIME_DIR/<runtime name>/<title id>.sock, folder 0700, socket 0600. When XDG_RUNTIME_DIR is unset
+     or not writable (Korri's sandbox): <data root>/companion/<title id>.sock, bound relative to the working folder,
+     socket 0660. No TCP, no /tmp fallback.
    - Same user or root only: every connection's SO_PEERCRED uid must be ours or 0, or it is closed at once (root can
      read all of the game's memory through /proc already).
    - The pause (draft 1, caps "pause"; ABI 2 runtimes only): requests pause and resume, a controller chord (default:
@@ -20,6 +21,7 @@
      pending read asks for, and never waits for a lock: when the server thread holds it, the reads run next frame. */
 #define _GNU_SOURCE 1
 #include "../runtime/companion.h"
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -335,16 +337,39 @@ int chk_module_load(const struct chk_runtime_info *info) {
   g_chord_ns = env_u64("CHK_PAUSE_HOLD_MS", 500, 10000) * 1000000ull;
   g_resume = env_u64("CHK_RESUME_BUTTONS", g_resume, 0xFFFF);   /* 0: no button resumes */
   for (int i = 0; i < MAX_CLIENTS; i++) g_cl[i].fd = -1;
-  const char *x = getenv("XDG_RUNTIME_DIR");
-  if (!x || x[0] != '/') { fprintf(stderr, "chk_socket: XDG_RUNTIME_DIR is not set: no socket\n"); return 3; }
-  char dir[96]; int k = snprintf(dir, sizeof dir, "%s/%s", x, info->runtime_name);
-  if (k < 0 || (size_t)k >= sizeof dir) return 4;
+  /* Where: $XDG_RUNTIME_DIR/<runtime name>/<title id>.sock (folder 0700, socket 0600). When XDG_RUNTIME_DIR is unset
+     or not writable (Korri's game sandbox mounts it read-only), the folder this module was loaded from,
+     <data root>/companion/, bound by its path relative to the working folder (the absolute one can pass sun_path's 108
+     bytes; still too long: through /proc/self/fd). That folder: a real folder of our user with no write bit for
+     others (group write is allowed: Korri gives it 2770 and ACLs), socket 0660. SO_PEERCRED stays the gate. */
+  const char *x = getenv("XDG_RUNTIME_DIR"), *where;
+  char dir[4096]; mode_t sock_umask; struct stat st; int k;
+  if (x && x[0] == '/' && !access(x, W_OK)) {
+    where = "XDG_RUNTIME_DIR";
+    k = snprintf(dir, sizeof dir, "%s/%s", x, info->runtime_name);
+    if (k < 0 || (size_t)k >= sizeof dir) return 4;
+    if (mkdir(dir, 0700) && errno != EEXIST) return fail("cannot make the socket folder");
+    if (lstat(dir, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0077)) {
+      fprintf(stderr, "chk_socket: %s must be our own folder with mode 0700: no socket\n", dir); return 5; }
+    sock_umask = 0177;
+  } else {
+    where = x && x[0] == '/' ? "the module's folder (XDG_RUNTIME_DIR is not writable)" : "the module's folder (XDG_RUNTIME_DIR is not set)";
+    Dl_info dl; if (!dladdr((void *)chk_module_load, &dl) || !dl.dli_fname || !strchr(dl.dli_fname, '/')) { fprintf(stderr, "chk_socket: cannot tell the module's folder: no socket\n"); return 3; }
+    k = snprintf(dir, sizeof dir, "%s", dl.dli_fname); if (k < 0 || (size_t)k >= sizeof dir) return 4;
+    *strrchr(dir, '/') = 0;
+    char cwd[4096]; size_t cl;   /* an absolute folder under the working folder: relative to it, shorter */
+    if (dir[0] == '/' && getcwd(cwd, sizeof cwd) && (cl = strlen(cwd)) > 1 && !strncmp(dir, cwd, cl) && dir[cl] == '/') memmove(dir, dir + cl + 1, strlen(dir + cl + 1) + 1);
+    if (!strncmp(dir, "./", 2)) memmove(dir, dir + 2, strlen(dir + 2) + 1);
+    if (lstat(dir, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & S_IWOTH)) {
+      fprintf(stderr, "chk_socket: %s must be a folder of our own user that others cannot write: no socket\n", dir); return 5; }
+    sock_umask = 0117;
+  }
   k = snprintf(g_path, sizeof g_path, "%s/%016llX.sock", dir, (unsigned long long)info->title_id);
-  if (k < 0 || (size_t)k >= sizeof g_path) return 4;
-  if (mkdir(dir, 0700) && errno != EEXIST) return fail("cannot make the socket folder");
-  struct stat st;
-  if (lstat(dir, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0077)) {
-    fprintf(stderr, "chk_socket: %s must be our own folder with mode 0700: no socket\n", dir); return 5; }
+  if (k < 0 || (size_t)k >= sizeof g_path) {   /* too long for sun_path: name the folder by a descriptor */
+    int dfd = open(dir, O_PATH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (dfd < 0) return fail("cannot open the socket folder");
+    k = snprintf(g_path, sizeof g_path, "/proc/self/fd/%d/%016llX.sock", dfd, (unsigned long long)info->title_id);
+    if (k < 0 || (size_t)k >= sizeof g_path) return 4; }
   struct sockaddr_un a; memset(&a, 0, sizeof a); a.sun_family = AF_UNIX; memcpy(a.sun_path, g_path, strlen(g_path) + 1);
   if (!lstat(g_path, &st)) {   /* a socket from an earlier run: in use (another game) or stale */
     if (!S_ISSOCK(st.st_mode)) { fprintf(stderr, "chk_socket: %s is not a socket: no socket\n", g_path); return 6; }
@@ -354,7 +379,7 @@ int chk_module_load(const struct chk_runtime_info *info) {
     unlink(g_path); }
   g_listen = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
   if (g_listen < 0) return fail("socket");
-  mode_t old = umask(0177);
+  mode_t old = umask(sock_umask);
   int rc = bind(g_listen, (struct sockaddr *)&a, sizeof a);
   umask(old);
   if (rc || listen(g_listen, 8)) { fail("bind/listen"); close(g_listen); g_listen = -1; return 8; }
@@ -362,7 +387,9 @@ int chk_module_load(const struct chk_runtime_info *info) {
   pthread_t th; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
   if (pthread_create(&th, &at, server, NULL)) { fail("thread"); return 10; }
   atexit(cleanup);
-  fprintf(stderr, "chk_socket: listening on %s%s\n", g_path, g_can_pause ? " (pause on)" : "");
+  { char abs[4096];   /* the log names the socket, and where it is from outside when bound by a relative path */
+    if (g_path[0] != '/' && realpath(dir, abs)) fprintf(stderr, "chk_socket: listening on %s = %s/%016llX.sock, in %s%s\n", g_path, abs, (unsigned long long)info->title_id, where, g_can_pause ? " (pause on)" : "");
+    else fprintf(stderr, "chk_socket: listening on %s, in %s%s\n", g_path, where, g_can_pause ? " (pause on)" : ""); }
   return 0; }
 
 /* An event for every client, made on any thread. */
