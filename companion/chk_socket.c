@@ -49,6 +49,7 @@
 /* the runtime's hold (ABI 2): weak, so the module still loads, without the pause, on an ABI 1 runtime */
 extern void chk_hold(int on) __attribute__((weak));
 static int g_can_pause;             /* the runtime has chk_hold */
+static uint64_t g_main;             /* main module base, when the build is Metroid Dread 2.1.0 (the tap guard); else 0 */
 /* Not part of the companion ABI: this runtime's own exports, used when they are there (weak, so any other runtime
    still loads the module). logf_ writes the game log (runtime/rt.h LOG); ov_is_open says the in-game menu (F1, or
    the controller shortcut) is open: nothing presents while the game is held, so a menu opened then would be
@@ -347,6 +348,8 @@ int chk_module_load(const struct chk_runtime_info *info) {
   if (!info || info->abi_version < 1 || info->struct_size < sizeof(struct chk_runtime_info)) return 2;
   g_ri = info;
   g_can_pause = info->abi_version >= 2 && chk_hold != NULL;
+  for (uint32_t k = 0; k < info->module_count; k++)   /* the game guard's offsets are Metroid Dread 2.1.0's */
+    if (!strcmp(info->modules[k].name, "main") && !memcmp(info->modules[k].build_id, "\x64\x67\x61\xF6\x43\xAF\xEB\xB3", 8)) g_main = info->modules[k].base;
   { const char *m = getenv("CHK_PAUSE_MODE");
     if (m && *m && strcmp(m, "tap") && strcmp(m, "hold")) fprintf(stderr, "chk_socket: CHK_PAUSE_MODE=%s ignored (tap or hold)\n", m);
     else if (m && !strcmp(m, "hold")) g_tap_mode = 0; }
@@ -471,6 +474,21 @@ static void pad_event(const struct chk_input *in, uint64_t pressed, uint64_t rel
   Req *e = event_req(&b); if (!e) return;
   pthread_mutex_lock(&g_lock); hand_over(e); pthread_mutex_unlock(&g_lock);
   (void)!write(g_wake[1], "w", 1); }
+/* Tap mode's game guard (Metroid Dread 2.1.0 only, by its build id): + reaches the game at once while a cutscene
+   plays or the game's own menus are open. Read from guest memory on the input thread at the + press: the cutscene
+   manager's current cinematic, [[main+0x1CBA0F0]]+0x58 (as the companion reader), and the game's pause flag, byte
+   [[main+0x1CBA088]]+0x231C (GOT 0x9CBF088, as the runtime's menu_buttons): pause menu, map, options, dialogs.
+   Returns NULL when + may arm, else why not; any failed read, or another game, is a reason (fail open: + to the game). */
+static const char *game_busy(void) {
+  if (!g_main) return "not Metroid Dread 2.1.0 (no game guard)";
+  uint64_t h = 0, m = 0, c = 0, g = 0, o = 0; uint8_t pz = 0;
+  if (chk_guest_read(g_main + 0x1CBA0F0, &h, 8) || (h && chk_guest_read(h, &m, 8)) || (h && m && chk_guest_read(m + 0x58, &c, 8)))
+    return "cannot read the cutscene manager";
+  if (c) return "a cutscene is playing";
+  if (chk_guest_read(g_main + 0x1CBA088, &g, 8) || !g || chk_guest_read(g, &o, 8) || !o || chk_guest_read(o + 0x231C, &pz, 1))
+    return "cannot read the game object";
+  if (pz) return "the game's own menu is open";
+  return NULL; }
 void chk_input(struct chk_input *in) {
   if (!g_can_pause) return;
   static uint64_t prev, down_ns[16], own_t0, tap_until, tap_bits, latch; static int owning, fired, handed, need_release, was_want, was_held;
@@ -485,7 +503,9 @@ void chk_input(struct chk_input *in) {
     /* the chord arms only on a press of its buttons alone, with the menu closed, and when the game would get it
        (not a skippable cutscene's hold -) */
     if (g_chord && !owning && (pressed & g_chord) && (in->game_buttons & pressed & g_chord)) {
+      const char *busy = NULL;
       if (others || menu) glog("pause %s not armed: %s", g_tap_mode ? "tap" : "chord", menu ? "the menu is open" : "other buttons are held (to the game as usual)");
+      else if (g_tap_mode && (busy = game_busy())) glog("pause tap not armed: %s (+ to the game)", busy);
       else { owning = 1; fired = 0; handed = 0; own_t0 = now; glog("pause %s armed (buttons 0x%llx)", g_tap_mode ? "tap" : "chord", (unsigned long long)g_chord); } }
     if (owning && !fired && !handed) {
       uint64_t ms = (now - own_t0) / 1000000ull;
