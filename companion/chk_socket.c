@@ -270,15 +270,23 @@ static void j_skip(J *j, int depth) {   /* any value */
      at [id]+0x10); markers M+0xD643F0 (records, ids at +8), count M+0xD64400; at most 6 (CanAdd main+0xEA53F0); add
      main+0xEA5584(M, color, &{x, y-100}, &CStrId "", 0) as the marker dialog's main+0xEA5408 does (it saves them to the
      scenario's blackboard MINIMAP:CustomMarkers); remove main+0xEA5A48(M, id)
-   - HUD (Eden Duo's write targets): the hide-HUD global main+0x72A01914 (1 = hidden) and its copy Game+0x1AE8; the
-     minimap's enable byte M+0xD63D90 (0 = hidden) */
+   - HUD: the in-game GUI's HUD H = [[Game+0x2240]+0x10]+0x2D0 (as the Lua HideHUD main+0x109AEA0 finds it). Its own
+     update (main+0x11E1558) hides it, with its own fade, every frame its forced-hidden byte H+0x236 is non-zero in its
+     normal mode (H+0x4A0 == 0); the game itself only ever clears that byte (main+0x11E4080, +0x11E7E7C)
+   - minimap: the manager's disable reasons, a set at M+0xD63D90 (count at +8; the minimap shows while it is empty):
+     main+0xE8F9A0(M, enable, &CStrId reason), as Lua EnableMinimap and the cutscene start (+0x118E408) use it
+   Not Eden Duo's HUD targets: in this build main+0x72A01914 is the debug ToggleHideHudAlways byte that nothing reads,
+   Game+0x1AE8 is the start of a member object, and M+0xD63D90 is that set's data pointer, not a flag */
 static Req *event_req(Buf *b);
 static void append(Req ***tail, Req *r);
 enum { D_GAME = 0x1CBA088, D_INPUT = 0x1CBA108, D_PROFILE = 0x1CBBF28, D_GAMMA = 0x1D09D58, D_RENDER = 0x1CBA0D0, D_STRTAB = 0x1CBA068 };
-#define D_HUD 0x72A01914ull
 enum { F_CSTRID = 0x3D4, F_SETGAMMA = 0xE04AAC, F_SETVIB = 0x74E3C, F_SECTION = 0x10472E0, F_TFLOAT = 0xABBC, F_TBOOL = 0xD228,
-       F_BBSET = 0x332C80, F_SAVEPROFILE = 0x1203854, F_MARK_ADD = 0xEA5584, F_MARK_DEL = 0xEA5A48 };
-enum { MM_SCENARIO = 0x110, MM_MAP = 0xD643F0, MM_COUNT = 0xD64400, MM_ENABLE = 0xD63D90, MARKER_LIMIT = 6 };
+       F_BBSET = 0x332C80, F_SAVEPROFILE = 0x1203854, F_MARK_ADD = 0xEA5584, F_MARK_DEL = 0xEA5A48, F_MINIMAP_ENABLE = 0xE8F9A0 };
+enum { MM_SCENARIO = 0x110, MM_MAP = 0xD643F0, MM_COUNT = 0xD64400, MM_REASONS = 0xD63D90, MARKER_LIMIT = 6 };
+enum { G_GUI = 0x2240, GUI_HUD = 0x2D0, HUD_HIDDEN = 0x236, HUD_MODE = 0x4A0 };
+/* the objects' vtables, read live on aka (run r2b, 2026-12-06): an object without its class's vtable is left alone */
+#define VT_HUD 0x1CB6050ull
+#define VT_MINIMAP 0x1CA9E48ull
 #define GAMMA_MIN 1.2
 #define GAMMA_MAX 3.2
 #define GAMMA_DEFAULT 2.2
@@ -350,7 +358,7 @@ static void reply_error(Req *r, const char *code, const char *msg) {
 static void act(Req *r) {
   Buf b = {0};
   if (r->kind == K_MARK_ADD || r->kind == K_MARK_DEL) {
-    uint64_t mm = minimap_mgr(), scen = mm ? rdp(mm + MM_SCENARIO) : 0, np = scen ? rdp(scen + 0x10) : 0; uint32_t count; char live[32] = "";
+    uint64_t mm = minimap_mgr(), scen = mm && rdp(mm) == g_main + VT_MINIMAP ? rdp(mm + MM_SCENARIO) : 0, np = scen ? rdp(scen + 0x10) : 0; uint32_t count; char live[32] = "";
     if (!mm || !np || chk_guest_read(np, live, sizeof live - 1) != CHK_OK || !rd32(mm + MM_COUNT, &count) || count > 64) { reply_error(r, "not_ready", "no live map (title, loading or no game)"); return; }
     live[sizeof live - 1] = 0;
     if (r->kind == K_MARK_ADD) {
@@ -397,30 +405,40 @@ static void act(Req *r) {
   }
   r->text = b.p; r->kind = K_REPLY; }
 
-/* The HUD and the minimap, hidden while a client is connected (g_hide_cfg), every frame so a new scene's objects are
-   hidden at once; on the last disconnect (and at exit) the game's own values go back. While hidden, a value the game
-   writes itself is kept as the one to restore. */
-static struct { int active; uint8_t glob; uint64_t mm; uint8_t mm_on; } H;
-static void hud_set(int want) {
+/* The HUD and the minimap, hidden while a client is connected (g_hide_cfg), through the game's own ways (above),
+   checked every frame so a new scene's HUD and minimap manager are hidden at once. On the last disconnect the forced-
+   hidden byte goes back to 0 and our minimap reason is removed; at exit only the byte (no game calls outside a frame). */
+static struct { int active; uint64_t hud, mm, reason; } H;
+static uint64_t hud_obj(void) {   /* the HUD, when it looks like one: 0 otherwise */
+  uint64_t g = game_obj(), gui = g ? rdp(g + G_GUI) : 0, ui = gui ? rdp(gui + 0x10) : 0, h = ui ? rdp(ui + GUI_HUD) : 0, vt;
+  uint8_t hid; uint32_t mode;
+  if (!h || !rd64(h, &vt) || vt != g_main + VT_HUD || !rd8(h + HUD_HIDDEN, &hid) || hid > 1 || !rd32(h + HUD_MODE, &mode) || mode > 16) return 0;
+  return h; }
+static int mm_ok(uint64_t mm, uint32_t *reasons) {   /* a minimap manager: its scenario name and a sane reason set */
+  uint64_t sid = mm && rdp(mm) == g_main + VT_MINIMAP ? rdp(mm + MM_SCENARIO) : 0, np = sid ? rdp(sid + 0x10) : 0; char c[2];
+  if (!np || chk_guest_read(np, c, 2) != CHK_OK || c[0] != 's' || !rd32(mm + MM_REASONS + 8, reasons) || *reasons > 64) return 0;
+  return 1; }
+static void hud_set(int want, int in_frame) {
   if (!g_can_act) return;
-  uint64_t gaddr = g_main + D_HUD, game = game_obj(), mm = game ? rdp(game + 0x2228) : 0; uint8_t v, one = 1, zero = 0;
+  uint64_t hud = hud_obj(), mm = minimap_mgr(); uint8_t v, one = 1, zero = 0; uint32_t n;
   if (want) {
-    if (!rd8(gaddr, &v)) return;
-    if (!H.active) { H.active = 1; H.glob = v; H.mm = 0; H.mm_on = 1; glog("hud: hidden while a companion is connected (game value %u)", v); }
-    else if (v != 1) H.glob = v;   /* the game changed it */
-    if (v != 1) chk_guest_write(gaddr, &one, 1);
-    if (game && rd8(game + 0x1AE8, &v) && v != 1) chk_guest_write(game + 0x1AE8, &one, 1);
-    if (mm && rd8(mm + MM_ENABLE, &v)) {
-      /* a 0 can be our own write (a manager seen before): only a non-zero value is surely the game's */
-      if (mm != H.mm) H.mm = mm;
-      if (v != 0) H.mm_on = v;
-      if (v != 0) chk_guest_write(mm + MM_ENABLE, &zero, 1); }
+    if (!H.active) { H.active = 1; H.hud = H.mm = 0; glog("hud: hiding the HUD and minimap while a companion is connected"); }
+    if (hud && rd8(hud + HUD_HIDDEN, &v) && v != 1) {
+      chk_guest_write(hud + HUD_HIDDEN, &one, 1);
+      if (hud != H.hud) { uint64_t vt = rdp(hud); H.hud = hud; glog("hud: HUD 0x%llx (vtable main+0x%llx) hidden", (unsigned long long)hud, (unsigned long long)(vt - g_main)); } }
+    if (in_frame && mm && mm_ok(mm, &n) && (mm != H.mm || n == 0)) {
+      if (!H.reason) H.reason = cstrid("KORRI_COMPANION");
+      uint64_t rp = H.reason ? put(&H.reason, 8) : 0;
+      if (rp && gcall(F_MINIMAP_ENABLE, mm, 0, rp, 0, 0, NULL, NULL)) {
+        if (mm != H.mm) { uint64_t vt = rdp(mm); glog("hud: minimap of manager 0x%llx (vtable main+0x%llx) hidden", (unsigned long long)mm, (unsigned long long)(vt - g_main)); }
+        H.mm = mm; } }
   } else if (H.active) {
     H.active = 0;
-    chk_guest_write(gaddr, &H.glob, 1);
-    if (game) chk_guest_write(game + 0x1AE8, &H.glob, 1);   /* the game mirrors the global into its object */
-    if (mm) chk_guest_write(mm + MM_ENABLE, &H.mm_on, 1);
-    glog("hud: restored (hide %u, minimap %u)", H.glob, H.mm_on);
+    if (hud && rd8(hud + HUD_HIDDEN, &v) && v == 1) chk_guest_write(hud + HUD_HIDDEN, &zero, 1);
+    int mm_back = 0;
+    if (in_frame && mm && H.reason && mm_ok(mm, &n)) { uint64_t rp = put(&H.reason, 8); mm_back = rp && gcall(F_MINIMAP_ENABLE, mm, 1, rp, 0, 0, NULL, NULL); }
+    H.hud = H.mm = 0;
+    glog("hud: restored (HUD %s, minimap %s)", hud ? "shown" : "none", mm_back ? "reason removed" : in_frame ? "none" : "left (not in a frame)");
   } }
 
 /* one message from client i */
@@ -565,7 +583,7 @@ static void *server(void *u) {
 
 /* ---------------------------------------------------------------- layer 0 entry points */
 static void cleanup(void) {
-  if (H.active) { hud_set(0); glog("hud: restored at exit"); }   /* unload: the game's own HUD values go back */
+  if (H.active) hud_set(0, 0);   /* unload: the HUD's byte goes back (the process is ending; no game calls here) */
   if (g_listen >= 0 && g_path[0]) unlink(g_path); }
 static int fail(const char *what) { fprintf(stderr, "chk_socket: %s (errno %d)\n", what, errno); return 1; }
 static uint64_t env_u64(const char *name, uint64_t def, uint64_t max) {
@@ -736,7 +754,7 @@ void chk_frame(const struct chk_frame_info *f) {
       append(&dt, r); continue; }
     if ((r->kind == K_PAUSE) == (f->paused != 0) || r->hold_gen != gen) { r->paused_now = f->paused != 0; append(&dt, r); }
     else append(&wt, r); }
-  if (g_can_act) { hud_set(g_hide_cfg && __atomic_load_n(&g_nclients, __ATOMIC_ACQUIRE) > 0); opt_poll(&dt, g_opt_force); g_opt_force = 0; }
+  if (g_can_act) { hud_set(g_hide_cfg && __atomic_load_n(&g_nclients, __ATOMIC_ACQUIRE) > 0, 1); opt_poll(&dt, g_opt_force); g_opt_force = 0; }
   uint64_t cost = now_ns() - t0;
   if (reads) {
     static int stats = -1; if (stats < 0) stats = getenv("CHK_SOCKET_STATS") != NULL;

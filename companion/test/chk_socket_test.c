@@ -52,8 +52,10 @@ uint64_t chk_guest_scratch(size_t n) { if (!in_frame) return 0; n = (n + 15) & ~
 #define GAMMAG 0x50000ull
 #define PROFILE 0x60000ull
 #define STRTAB 0x70000ull
+#define HUD 0xB0000ull
+static uint32_t reasons(uint64_t m) { uint32_t n; memcpy(&n, at(m + 0xD63D98, 4), 4); return n; }
 static uint32_t ids[16], nids, next_id = 1; static int saves, bbsets; static char last_key[32];
-static uint64_t mm_now = MM;
+static uint64_t mm_now = MM; static int reason_in[2], minimap_calls;
 static uint64_t cstr_of(const char *s) { uint64_t h = 0xA0000; for (; *s; s++) h = h * 31 + (uint8_t)*s; return 0x100000000ull + (h & 0xFFFFF0); }
 static char strs[16][32]; static int nstrs;
 int chk_guest_call(struct chk_call *c) {
@@ -73,6 +75,11 @@ int chk_guest_call(struct chk_call *c) {
     put64(mm_now + 0xD643F0 + 8, 0x80000); memcpy(at(0x80000, 64), ids, 64); put32(mm_now + 0xD64400, nids); }
   else if (off == 0xEA5A48) { for (uint32_t i = 0; i < nids; i++) if (ids[i] == c->x[1]) { memmove(ids + i, ids + i + 1, (nids - i - 1) * 4); nids--; break; }
     memcpy(at(0x80000, 64), ids, 64); put32(mm_now + 0xD64400, nids); }
+  else if (off == 0xE8F9A0) {   /* the minimap's disable reasons: a count at M+0xD63D90+8, one reason here */
+    uint32_t n; memcpy(&n, at(c->x[0] + 0xD63D98, 4), 4); uint64_t r; chk_guest_read(c->x[2], &r, 8);
+    if (!(c->x[1] & 1) && !reason_in[c->x[0] == MM2]) { n++; reason_in[c->x[0] == MM2] = 1; }
+    else if ((c->x[1] & 1) && reason_in[c->x[0] == MM2]) { n--; reason_in[c->x[0] == MM2] = 0; }
+    memcpy(at(c->x[0] + 0xD63D98, 4), &n, 4); minimap_calls++; }
   else return CHK_ERR_ARGS;
   return CHK_OK; }
 static int ov_dim = -1, ov_w;
@@ -85,14 +92,16 @@ __attribute__((weak)) void chk_frame(const struct chk_frame_info *i) { (void)i; 
 __attribute__((weak)) int chk_module_load(const struct chk_runtime_info *i) { (void)i; return 0; }
 
 static void mm_make(uint64_t m, const char *scen) {   /* a CMinimapManager with the scenario's name and no markers */
-  region(m + 0x110, 8); region(m + 0xD63D90, 1); region(m + 0xD643F0, 24); region(m + 0xD64400, 4);
+  region(m, 8); put64(m, MAIN + 0x1CA9E48); region(m + 0x110, 8); region(m + 0xD63D90, 16); region(m + 0xD643F0, 24); region(m + 0xD64400, 4);
   uint64_t sid = m + 0x500000; region(sid, 0x18); uint64_t name = m + 0x600000; strcpy((char *)region(name, 32), scen);
-  put64(m + 0x110, sid); put64(sid + 0x10, name); put8(m + 0xD63D90, 1); }
+  put64(m + 0x110, sid); put64(sid + 0x10, name); }
 static void guest_make(void) {
   region(MAIN + 0x1CBA088, 8); region(MAIN + 0x1CBA0F0, 8); region(MAIN + 0x1CBA108, 8); region(MAIN + 0x1CBBF28, 8);
-  region(MAIN + 0x1D09D58, 8); region(MAIN + 0x1CBA0D0, 8); region(MAIN + 0x1CBA068, 8); region(MAIN + 0x72A01914, 1);
+  region(MAIN + 0x1D09D58, 8); region(MAIN + 0x1CBA0D0, 8); region(MAIN + 0x1CBA068, 8);
   region(0x1000, 8); put64(MAIN + 0x1CBA088, 0x1000); put64(0x1000, GAME);
   region(GAME, 0x3000); put64(GAME + 0x2228, MM);
+  region(0xA000, 0x20); region(HUD, 0x500); put64(GAME + 0x2240, 0xA000); put64(0xA000 + 0x10, 0xA100); region(0xA100, 0x300);
+  put64(0xA100 + 0x2D0, HUD); put64(HUD, MAIN + 0x1CB6050);
   region(0x3000, 8); region(0x4000, 0x60); put64(MAIN + 0x1CBA0F0, 0x3000); put64(0x3000, 0x4000);   /* no cutscene */
   region(0x5000, 8); region(INPUT, 0x2210); put64(MAIN + 0x1CBA108, 0x5000); put64(0x5000, INPUT); put8(INPUT + 0x2209, 1);
   region(GAMMAG, 0x30); put64(MAIN + 0x1D09D58, GAMMAG); float g = 2.2f; memcpy(at(GAMMAG + 0x24, 4), &g, 4);
@@ -133,8 +142,8 @@ static int cl_until(int fd, const char *needle) {   /* messages until one holds 
 static int fails;
 #define CHECK(c, what) do { int ok_ = (c); printf("  %s: %s\n", ok_ ? "PASS" : "FAIL", what); fails += !ok_; } while (0)
 static void at_exit_check(void) {   /* registered before the module's own handler, so it runs after it */
-  int ok = get8(MAIN + 0x72A01914) == 0 && get8(GAME + 0x1AE8) == 0 && get8(MM + 0xD63D90) == 1;
-  printf("X1 exit with a client connected\n  %s: the HUD and minimap are restored at exit\n", ok ? "PASS" : "FAIL");
+  int ok = get8(HUD + 0x236) == 0;
+  printf("X1 exit with a client connected\n  %s: the HUD byte is restored at exit (no game call outside a frame)\n", ok ? "PASS" : "FAIL");
   if (!ok) _exit(1); }
 
 int main(int argc, char **argv) {
@@ -153,25 +162,35 @@ int main(int argc, char **argv) {
   CHECK(ov_dim == 153 && ov_w == 0, "chk_overlay_set got dim 153/255 and no image");
 
   puts("H0 no client: the HUD is the game's"); frames(3);
-  CHECK(get8(MAIN + 0x72A01914) == 0 && get8(MM + 0xD63D90) == 1 && get8(GAME + 0x1AE8) == 0, "nothing written");
+  CHECK(get8(HUD + 0x236) == 0 && reasons(MM) == 0 && minimap_calls == 0, "nothing written, no game call");
   puts("H1 a client connects: hello, the options event, the HUD hidden");
   int c = cl_connect(sock);
   CHECK(cl_recv(c) && strstr(msg, "\"hello\"") && strstr(msg, "\"options\",\"markers\",\"hud\""), "hello caps has options, markers, hud");
   CHECK(cl_until(c, "\"name\":\"options\"") && strstr(msg, "\"rumble\":true") && strstr(msg, "\"gamma\":2.20") && strstr(msg, "\"gamma_range\":[1.2,3.2,2.2,0.1]"), "options event: rumble true, gamma 2.20, range");
   frames(2);
-  CHECK(get8(MAIN + 0x72A01914) == 1 && get8(GAME + 0x1AE8) == 1 && get8(MM + 0xD63D90) == 0, "HUD global 1, game copy 1, minimap 0");
-  puts("H2 a new scene: a new minimap manager is hidden at once");
-  mm_make(MM2, "s020_magma"); put64(GAME + 0x2228, MM2); put8(GAME + 0x1AE8, 0); frames(2);
-  CHECK(get8(MM2 + 0xD63D90) == 0 && get8(GAME + 0x1AE8) == 1, "new manager's minimap 0, the game copy 1 again");
+  CHECK(get8(HUD + 0x236) == 1 && reasons(MM) == 1, "HUD forced-hidden byte 1, one minimap reason");
+  int calls = minimap_calls; frames(5);
+  CHECK(minimap_calls == calls, "no further minimap calls while nothing changes");
+  puts("H2 a new scene: a new minimap manager is hidden at once; the game shows its HUD again");
+  mm_make(MM2, "s020_magma"); put64(GAME + 0x2228, MM2); put8(HUD + 0x236, 0); frames(2);
+  CHECK(reasons(MM2) == 1 && get8(HUD + 0x236) == 1, "new manager: our reason; the HUD byte 1 again");
   put64(GAME + 0x2228, MM); frames(2);
-  puts("H3 the client disconnects: the game's values back");
+  puts("H3 the client disconnects: the game's state back");
   close(c); frames(5);
-  CHECK(get8(MAIN + 0x72A01914) == 0 && get8(GAME + 0x1AE8) == 0 && get8(MM + 0xD63D90) == 1, "HUD global 0, game copy 0, minimap 1");
-  puts("H4 the game changes the minimap while hidden: its value is the one restored");
-  c = cl_connect(sock); frames(3); put8(MM + 0xD63D90, 1); frames(2);   /* the game re-enabled it: now 1 is its value */
-  CHECK(get8(MM + 0xD63D90) == 0, "hidden again");
+  CHECK(get8(HUD + 0x236) == 0 && reasons(MM) == 0, "HUD byte 0, our minimap reason removed");
+  puts("H4 the game clears the minimap reasons while hidden: added again");
+  c = cl_connect(sock); frames(3); { uint32_t z = 0; memcpy(at(MM + 0xD63D98, 4), &z, 4); reason_in[0] = 0; } frames(2);
+  CHECK(reasons(MM) == 1, "our reason added again");
   close(c); frames(5);
-  CHECK(get8(MM + 0xD63D90) == 1, "restored to the game's last value (1)");
+  CHECK(reasons(MM) == 0 && get8(HUD + 0x236) == 0, "restored");
+  puts("H6 an object with another vtable: not touched");
+  put64(HUD, MAIN + 0x1CB6058); c = cl_connect(sock); frames(3);
+  CHECK(get8(HUD + 0x236) == 0, "HUD left alone (vtable is not the HUD's)");
+  close(c); frames(5); put64(HUD, MAIN + 0x1CB6050);
+  puts("H5 a HUD byte that is not a flag: not touched");
+  put8(HUD + 0x236, 7); c = cl_connect(sock); frames(3);
+  CHECK(get8(HUD + 0x236) == 7, "left alone (not a HUD)");
+  close(c); frames(5); put8(HUD + 0x236, 0);
 
   c = cl_connect(sock); while (cl_recv(c)) {}
   puts("T1 + tap: paused on map");
@@ -233,7 +252,7 @@ int main(int argc, char **argv) {
   { float g2 = 1.5f; memcpy(at(GAMMAG + 0x24, 4), &g2, 4); }
   CHECK(cl_until(c, "\"gamma\":1.50"), "options event: gamma 1.50");
   frames(3);
-  CHECK(get8(MAIN + 0x72A01914) == 1, "the HUD hidden (a client is connected) before exit");
+  CHECK(get8(HUD + 0x236) == 1, "the HUD hidden (a client is connected) before exit");
   printf("%s\n", fails ? "FAILED" : "all passed so far");
   if (fails) _exit(1);
   return 0; }
