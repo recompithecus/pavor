@@ -79,6 +79,80 @@ int chk_guest_read(uint64_t addr, void* buf, size_t n){
 #endif
 }
 
+/* ABI 3. The same checks as chk_guest_read, plus write permission; process_vm_writev on our own process reports a
+   page that went away instead of crashing */
+int chk_guest_write(uint64_t addr, const void* buf, size_t n){
+  if(!buf || n>CHK_READ_MAX) return CHK_ERR_ARGS;
+  if(!n) return CHK_OK;
+  if(addr>=AS_SIZE || n>AS_SIZE-addr) return CHK_ERR_UNMAPPED;
+  for(u64 a=addr, end=addr+n; a<end;){ MemBlock b; mem_query(a,&b);
+    if(b.state==MS_FREE || b.state==MS_INACCESSIBLE || (b.perm&PERM_RW)!=PERM_RW || b.addr+b.size<=a) return CHK_ERR_UNMAPPED;
+    a=b.addr+b.size; }
+#if defined(__linux__)
+  struct iovec local={(void*)buf,n}, remote={(void*)GP(addr),n};
+  ssize_t got=process_vm_writev(getpid(),&local,1,&remote,1,0);
+  if(got==(ssize_t)n) return CHK_OK;
+  if(got>=0 || errno==EFAULT) return CHK_ERR_UNMAPPED;
+  return CHK_ERR_PLATFORM;
+#else
+  return CHK_ERR_PLATFORM;
+#endif
+}
+
+/* ABI 3: game calls. Only on the main thread while chk_frame runs (g_in_frame): the thread is then at the end of its
+   frame, inside the present (vi's queue-buffer request, no runtime lock held), and its guest registers are those of
+   that request. The call runs below a scratch area under the thread's stack pointer, with its own return address
+   (CALL_RET, never code), and everything the thread had is put back afterwards: all registers, and the IPC message
+   buffer at the start of its TLS (the game's own request is still in it; a call that talks to a service writes
+   there). */
+#define CALL_RET 0xFFFFFFFFFFFFFFF0ull
+#define SCRATCH_MAX (16u<<10)
+static int g_in_frame;               /* main thread: inside a chk_frame call */
+static u64 g_scratch_top, g_scratch_used;
+uint64_t chk_guest_scratch(size_t n){
+  if(!g_in_frame) return 0;
+  KThread* t=kthread_cur(); if(!t || !t->is_main) return 0;
+  n=(n+15)&~(size_t)15; if(!n || n>SCRATCH_MAX || g_scratch_used+n>SCRATCH_MAX) return 0;
+  g_scratch_used+=n; return g_scratch_top-g_scratch_used; }
+int chk_guest_call(struct chk_call* k){
+  if(!k || k->struct_size<sizeof *k) return CHK_ERR_ARGS;
+  KThread* t=kthread_cur(); if(!g_in_frame || !t || !t->is_main) return CHK_ERR_STATE;
+  CPU* c=&t->cpu;
+  if(k->fn<c->code_lo || k->fn>=c->code_hi || (k->fn&3)) return CHK_ERR_ARGS;
+  static CPU saved; static u8 ipc[0x100];
+  memcpy(&saved,c,sizeof saved);
+  u64 tls=c->tpidrro; int has_tls= tls && chk_guest_read(tls,ipc,sizeof ipc)==CHK_OK;
+  for(int i=0;i<8;i++){ c->x[i]=k->x[i]; c->v[i].d[0]=k->v[i]; c->v[i].d[1]=0; }
+  c->x[30]=CALL_RET; c->x[31]=(g_scratch_top-g_scratch_used-64)&~15ull; c->pc=k->fn; c->excl_on=0;
+  GuestFn f=swr_lookup(c,k->fn); f(c,k->fn);
+  while(c->pc!=CALL_RET){ if(!c->pc) break; GuestFn g=swr_lookup(c,c->pc); g(c,c->pc); }
+  int ok=c->pc==CALL_RET;
+  k->ret_x0=c->x[0]; k->ret_v0=c->v[0].d[0];
+  memcpy(c,&saved,sizeof saved);
+  if(has_tls) memcpy(GP(tls),ipc,sizeof ipc);
+  if(!ok){ WARN("companion: guest call %llx did not return to the module\n",(unsigned long long)k->fn); return CHK_ERR_PLATFORM; }
+  return CHK_OK; }
+
+/* ABI 3: the overlay's look, read by dread_ui/ov.cpp at each overlay frame (ov_look) */
+static PMutex g_ovl_lk; static int g_ovl_init;
+static u32 g_ovl_dim=89, g_ovl_text=1, g_ovl_w, g_ovl_h, g_ovl_rev; static u8* g_ovl_px; static float g_ovl_height;
+int chk_overlay_set(const struct chk_overlay* o){
+  if(!o || o->struct_size<sizeof *o || o->dim>255) return CHK_ERR_ARGS;
+  if(o->w || o->h){ if(!o->rgba || !o->w || !o->h || o->w>4096 || o->h>4096 || !(o->height>=0.0f && o->height<=1.0f)) return CHK_ERR_ARGS; }
+  if(!__atomic_exchange_n(&g_ovl_init,1,__ATOMIC_ACQ_REL)) pm_init(&g_ovl_lk);
+  u8* px=NULL; if(o->w && !g_ovl_px){ px=malloc((size_t)o->w*o->h*4); if(!px) return CHK_ERR_ARGS; memcpy(px,o->rgba,(size_t)o->w*o->h*4); }
+  pm_lock(&g_ovl_lk);
+  g_ovl_dim=o->dim; g_ovl_text=!!o->text;
+  if(px){ g_ovl_px=px; g_ovl_w=o->w; g_ovl_h=o->h; g_ovl_height=o->height; }
+  g_ovl_rev++;
+  pm_unlock(&g_ovl_lk);
+  LOG("companion: overlay dim %u/255, %s\n",o->dim,g_ovl_px? "an image" : o->text? "the PAUSE text" : "no text");
+  return CHK_OK; }
+/* ov.cpp: the look now. The image's pixels stay valid for the process once set */
+void companion_overlay_look(u32* dim, u32* text, u32* w, u32* h, const u8** px, float* height, u32* rev){
+  if(!g_ovl_init){ *dim=89; *text=1; *w=*h=0; *px=NULL; *height=0; *rev=0; return; }
+  pm_lock(&g_ovl_lk); *dim=g_ovl_dim; *text=g_ovl_text; *w=g_ovl_w; *h=g_ovl_h; *px=g_ovl_px; *height=g_ovl_height; *rev=g_ovl_rev; pm_unlock(&g_ovl_lk); }
+
 static void info_fill(void){
   struct chk_runtime_info* r=&g_chk_info; memset(r,0,sizeof *r);
   r->struct_size=sizeof *r; r->abi_version=CHK_ABI_VERSION;
@@ -140,6 +214,13 @@ void companion_input(u64 phys, i32 lx, i32 ly, i32 rx, i32 ry, u64* b, i32* glx,
   if(g_held){ *b=0; *glx=*gly=*grx=*gry=0; }
   __atomic_add_fetch(&g_input_polls,1,__ATOMIC_RELEASE); }   /* the frame before the hold (the overlay frame) still gets the player's input */
 
+/* chk_frame with the game calls allowed: the scratch area starts 512 bytes under the thread's stack pointer */
+static void frame_call(struct chk_frame_info* i){
+  KThread* t=kthread_cur();
+  g_scratch_top=(t->cpu.x[31]-512)&~15ull; g_scratch_used=0; g_in_frame=1;
+  g_chk_frame(i);
+  g_in_frame=0; }
+
 /* The hold, on the main thread at frame end. The frame after the request is presented with the overlay, then the
    thread waits here: chk_frame keeps running (paused = 1) about every 16.7 ms, so reads still get answers. */
 static void companion_hold(struct chk_frame_info* i){
@@ -152,7 +233,7 @@ static void companion_hold(struct chk_frame_info* i){
     while(now<next && __atomic_load_n(&g_hold_req,__ATOMIC_ACQUIRE) && !g_quit){ u64 d=next-now; plat_sleep_ns((i64)(d>2000000ull? 2000000ull : d)); now=plat_ns(); }
     if(now-next>100000000ull) next=now;
     if(!__atomic_load_n(&g_hold_req,__ATOMIC_ACQUIRE)) break;
-    i->paused=1; i->time_ns=plat_ns(); i->presents_since_last=0; g_chk_frame(i); }
+    i->paused=1; i->time_ns=plat_ns(); i->presents_since_last=0; frame_call(i); }
   /* the release: the game's controller state is the player's again (two polls: video_poll, then hid_update writes it)
      before the main thread runs on, or the first frame would read the neutral state of the hold and Samus would stop */
   __atomic_store_n(&g_held,0,__ATOMIC_RELEASE);
@@ -171,9 +252,9 @@ void companion_frame(void){
   g_chk_last_frame=fr;
   /* SWR_COMPANION_STATS=1: the time of each chk_frame call, logged as median and max per 1,000 calls */
   static int stats=-1; if(stats<0) stats= getenv("SWR_COMPANION_STATS")!=NULL;
-  if(!stats) g_chk_frame(&i);
+  if(!stats) frame_call(&i);
   else { static u32 ns[1000]; static int n;
-    u64 t0=plat_ns(); g_chk_frame(&i); u64 d=plat_ns()-t0; ns[n++]= d>0xFFFFFFFFull? 0xFFFFFFFFu : (u32)d;
+    u64 t0=plat_ns(); frame_call(&i); u64 d=plat_ns()-t0; ns[n++]= d>0xFFFFFFFFull? 0xFFFFFFFFu : (u32)d;
     if(n==1000){ n=0; u32 v[1000]; memcpy(v,ns,sizeof v);
       for(int a=1;a<1000;a++){ u32 x=v[a]; int b=a; while(b && v[b-1]>x){ v[b]=v[b-1]; b--; } v[b]=x; }
       LOG("companion: chk_frame over 1000 frames (to frame %llu): median %.1f us, max %.1f us\n",(unsigned long long)fr,(v[499]+v[500])/2e3,v[999]/1e3); } }

@@ -344,9 +344,27 @@ static void test_window_shot() {
 // companion hold (runtime companion.c): the frame that stays on screen while a companion module holds the game, dimmed
 // a little with PAUSE in the middle. Only with a module installed; without one companion_overlay_on() is always 0
 extern "C" int companion_overlay_on(void);
+// ABI 3 (chk_overlay_set): the module may set the dim and give an image for PAUSE (say, the word in the game's own
+// font); without one, the ABI 2 look
+extern "C" void companion_overlay_look(unsigned* dim, unsigned* text, unsigned* w, unsigned* h, const unsigned char** px, float* height, unsigned* rev);
+static ImTextureData* g_pause_tex;   // the module's image, made once in this ImGui context (the GPU thread)
 static void draw_pause(float w, float h) {
     ImDrawList* d = ImGui::GetForegroundDrawList();
-    d->AddRectFilled(ImVec2(0, 0), ImVec2(w, h), IM_COL32(0, 0, 0, 89));   // about 35 % darker
+    unsigned dim, text, iw, ih, rev; const unsigned char* px; float ihf;
+    companion_overlay_look(&dim, &text, &iw, &ih, &px, &ihf, &rev);
+    d->AddRectFilled(ImVec2(0, 0), ImVec2(w, h), IM_COL32(0, 0, 0, dim));   // ABI 2: 89, about 35 % darker
+    if (px && iw && ih) {
+        if (!g_pause_tex) {
+            g_pause_tex = IM_NEW(ImTextureData)(); g_pause_tex->Create(ImTextureFormat_RGBA32, (int)iw, (int)ih);
+            memcpy(g_pause_tex->GetPixels(), px, (size_t)iw * ih * 4);
+            g_pause_tex->UseColors = true; ImGui::RegisterUserTexture(g_pause_tex);
+        }
+        float dh = ihf > 0 ? h * ihf : ih * h / 1080.0f, dw = dh * iw / ih;
+        ImVec2 p0((w - dw) * 0.5f, (h - dh) * 0.5f);
+        d->AddImage(g_pause_tex->GetTexRef(), p0, ImVec2(p0.x + dw, p0.y + dh));
+        return;
+    }
+    if (!text) return;
     ImFont* f = g_fonts.head ? g_fonts.head : ImGui::GetFont();
     float size = std::max(24.0f, h * 0.06f), track = size * 0.18f;       // spaced capitals, Dread's menu headings
     const char* word = "PAUSE"; float tw = 0;

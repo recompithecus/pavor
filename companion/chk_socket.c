@@ -60,12 +60,21 @@ static void glog(const char *f, ...) {
   char t[256]; va_list a; va_start(a, f); vsnprintf(t, sizeof t, f, a); va_end(a);
   if (logf_) logf_(1, "chk_socket: %s\n", t); else fprintf(stderr, "chk_socket: %s\n", t); }
 
+/* ABI 3 (weak: the module still loads on an ABI 1 or 2 runtime, without them): writes and game calls on the game
+   thread, and the overlay's look */
+extern int chk_guest_write(uint64_t addr, const void *buf, size_t n) __attribute__((weak));
+extern int chk_guest_call(struct chk_call *c) __attribute__((weak));
+extern uint64_t chk_guest_scratch(size_t n) __attribute__((weak));
+extern int chk_overlay_set(const struct chk_overlay *o) __attribute__((weak));
+static int g_can_act;               /* ABI 3 and Metroid Dread 2.1.0: options, markers and the HUD */
+static int g_nclients;              /* atomic: clients connected (the HUD hides while there is one) */
+
 static const struct chk_runtime_info *g_ri;
 static char g_path[108];
 static int g_listen = -1, g_wake[2] = {-1, -1};
 
 /* ---------------------------------------------------------------- reads waiting for a frame, and done ones */
-enum { K_READ, K_PAUSE, K_RESUME, K_EVENT };
+enum { K_READ, K_PAUSE, K_RESUME, K_EVENT, K_REPLY, K_MARK_ADD, K_MARK_DEL, K_OPTION };
 typedef struct Req {
   struct Req *next;
   int kind;                         /* K_*: a read, a pause or resume request, or an event for every client */
@@ -81,6 +90,11 @@ typedef struct Req {
   uint8_t *data;                    /* the ranges' bytes, back to back */
   uint64_t frame, time_ns, psl, cost_ns, queued_ns;
   int paused_now;                   /* K_PAUSE/K_RESUME: the hold state when answered */
+  const char *page;                 /* K_PAUSE: the page asked for ("map" when none) */
+  /* K_MARK_ADD, K_MARK_DEL, K_OPTION: the request's fields; done on the game thread, which makes the answer (K_REPLY) */
+  char type[16], area[32], name[16];
+  double x, y, value; uint64_t color, marker;
+  int has_x, has_y, has_value, value_bool, has_color, has_marker;
 } Req;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static Req *g_pending;              /* reads waiting for a frame, in arrival order */
@@ -93,10 +107,13 @@ static int g_want;                  /* atomic: 1 = this module asked the runtime
 static unsigned g_hold_gen;         /* atomic: +1 at every ask */
 static const char *g_cause = "request";   /* why the last ask: "request", "chord", "button" */
 static int g_paused_seen;           /* game thread: the paused state of the last chk_frame */
-static void hold(int on, const char *cause) {
+static const char *g_page = "map";  /* the page the last pause asked for: "map", "log", "samus", "options" (draft 2) */
+static void hold_page(int on, const char *cause, const char *page) {
   if (!g_can_pause) return;
+  if (on && page) __atomic_store_n(&g_page, page, __ATOMIC_RELEASE);
   __atomic_store_n(&g_cause, cause, __ATOMIC_RELEASE); __atomic_store_n(&g_want, on, __ATOMIC_RELEASE); __atomic_add_fetch(&g_hold_gen, 1, __ATOMIC_ACQ_REL);
   chk_hold(on); }
+static void hold(int on, const char *cause) { hold_page(on, cause, on ? "map" : NULL); }
 
 /* ---------------------------------------------------------------- clients (server thread only) */
 typedef struct {
@@ -142,7 +159,7 @@ static void b_b64(Buf *b, const uint8_t *p, size_t n) {
 /* ---------------------------------------------------------------- sending (server thread) */
 static void cl_drop(int i) {
   Client *c = &g_cl[i]; if (c->fd < 0) return;
-  close(c->fd); c->fd = -1; c->gen++; free(c->in); free(c->out); c->in = c->out = NULL;
+  close(c->fd); c->fd = -1; c->gen++; __atomic_sub_fetch(&g_nclients, 1, __ATOMIC_ACQ_REL); free(c->in); free(c->out); c->in = c->out = NULL;
   c->in_n = c->in_cap = c->out_n = c->out_off = c->out_cap = 0; c->pending = 0; }
 static void cl_queue(int i, const Buf *m) {   /* one framed message */
   Client *c = &g_cl[i]; if (c->fd < 0) return;
@@ -179,7 +196,7 @@ static void send_hello(int i) {
     B_LIT(&b, "{\"name\":"); b_str(&b, m->name);
     b_fmt(&b, ",\"base\":%llu,\"size\":%llu,\"build_id\":", (unsigned long long)m->base, (unsigned long long)m->size); b_hex(&b, m->build_id, 32); B_LIT(&b, "}"); }
   b_fmt(&b, "],\"guest_size\":%llu,\"caps\":[\"read\"%s],\"limits\":{\"max_message\":%u,\"max_ranges\":%u,\"max_read_bytes\":%u,\"max_pending\":%u,\"max_clients\":%u}}",
-        (unsigned long long)r->guest_size, g_can_pause ? ",\"pause\"" : "", MAX_IN, MAX_RANGES, MAX_READ_BYTES, MAX_PENDING, MAX_CLIENTS);
+        (unsigned long long)r->guest_size, g_can_pause ? (g_can_act ? ",\"pause\",\"options\",\"markers\",\"hud\"" : ",\"pause\"") : "", MAX_IN, MAX_RANGES, MAX_READ_BYTES, MAX_PENDING, MAX_CLIENTS);
   cl_queue(i, &b); free(b.p); }
 static void send_read(Req *q) {
   if (q->kind == K_EVENT) { Buf b = {0}; b_add(&b, q->text, strlen(q->text));
@@ -188,10 +205,12 @@ static void send_read(Req *q) {
   int i = q->client; if (g_cl[i].fd < 0 || g_cl[i].gen != q->gen) return;
   g_cl[i].pending--;
   Buf b = {0};
+  if (q->kind == K_REPLY) { b_add(&b, q->text, strlen(q->text)); cl_queue(i, &b); free(b.p); return; }
   if (q->kind != K_READ) {
-    b_fmt(&b, "{\"type\":\"%s\",\"id\":%llu,\"ok\":true,\"paused\":%s,\"frame\":%llu,\"time_ns\":%llu}", q->kind == K_PAUSE ? "pause" : "resume",
+    b_fmt(&b, "{\"type\":\"%s\",\"id\":%llu,\"ok\":true,\"paused\":%s,\"frame\":%llu,\"time_ns\":%llu", q->kind == K_PAUSE ? "pause" : "resume",
           (unsigned long long)q->id, q->paused_now ? "true" : "false", (unsigned long long)q->frame, (unsigned long long)q->time_ns);
-    cl_queue(i, &b); free(b.p); return; }
+    if (q->kind == K_PAUSE) b_fmt(&b, ",\"page\":\"%s\"", q->page);
+    B_LIT(&b, "}"); cl_queue(i, &b); free(b.p); return; }
   b_fmt(&b, "{\"type\":\"read\",\"id\":%llu,\"frame\":%llu,\"time_ns\":%llu,\"presents_since_last\":%llu,\"frame_cost_ns\":%llu,\"wait_ns\":%llu,\"results\":[",
         (unsigned long long)q->id, (unsigned long long)q->frame, (unsigned long long)q->time_ns, (unsigned long long)q->psl,
         (unsigned long long)q->cost_ns, (unsigned long long)(q->time_ns - q->queued_ns));
@@ -216,6 +235,14 @@ static int j_u64(J *j, uint64_t *v) {   /* a non-negative integer below 2^53 */
   while (p < j->e && *p >= '0' && *p <= '9') { x = x * 10 + (uint64_t)(*p - '0'); if (++d > 16) { j->err = 1; return 0; } p++; }
   if (!d || (p < j->e && (*p == '.' || *p == 'e' || *p == 'E')) || x >= (1ull << 53)) { j->err = 1; return 0; }
   j->s = p; *v = x; return 1; }
+static int j_num(J *j, double *v) {   /* a JSON number, finite (draft 2: marker positions, option values) */
+  j_ws(j); const char *p = j->s; char t[40]; size_t k = 0;
+  while (p < j->e && k + 1 < sizeof t && ((*p >= '0' && *p <= '9') || *p == '-' || *p == '+' || *p == '.' || *p == 'e' || *p == 'E')) t[k++] = *p++;
+  t[k] = 0; char *end; double x = strtod(t, &end);
+  if (!k || *end || x != x || x > 1e300 || x < -1e300) { j->err = 1; return 0; }
+  j->s = p; *v = x; return 1; }
+static int j_lit(J *j, const char *w) {   /* true, false */
+  j_ws(j); size_t n = strlen(w); if ((size_t)(j->e - j->s) >= n && !memcmp(j->s, w, n)) { j->s += n; return 1; } return 0; }
 static void j_skip(J *j, int depth) {   /* any value */
   if (depth > 16) { j->err = 1; return; }
   j_ws(j); if (j->s >= j->e) { j->err = 1; return; }
@@ -228,15 +255,194 @@ static void j_skip(J *j, int depth) {   /* any value */
   else { const char *p = j->s; while (p < j->e && (*p == '-' || *p == '+' || *p == '.' || (*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z'))) p++;
     if (p == j->s) { j->err = 1; return; } j->s = p; } }
 
+/* ---------------------------------------------------------------- Metroid Dread 2.1.0 (draft 2, ABI 3)
+   Options, markers and the HUD, through the game's own code on its main thread (chk_frame). Every address is main +
+   an offset of build 646761F643AFEBB3 (g_can_act needs that build); found by static reading of the game's own options,
+   gamma and custom-marker screens (pause-hook-2, 2026-12-06):
+   - gamma: SetGamma main+0xE04AAC(Game, s0) (the gamma screen calls it at +0xB20AA0); live float [[main+0x1D09D58]]+0x24;
+     the screen's range: +0xB20D04 adds 0.1 up to 3.2, +0xB20DCC takes 0.1 down to 1.2; default 2.2 (+0xE04B14, +0xB21060)
+   - rumble: the input manager [[main+0x1CBA108]], flag byte +0x2209, setter main+0x74E3C(mgr, on) (the options menu calls
+     it at +0xB65974)
+   - both saved as the options screens do: profile P = [[main+0x1CBBF28]], its blackboard [P+0x2B0], section USER_DATA,
+     props GammaValue (float, type main+0xABBC) and RumbleTunable (bool, type main+0xD228), set by main+0x332C80, then the
+     profile saved by main+0x1203854(P)
+   - markers: CMinimapManager M = [Game+0x2228] (Game = [[main+0x1CBA088]]), the current scenario's CStrId at M+0x110 (name
+     at [id]+0x10); markers M+0xD643F0 (records, ids at +8), count M+0xD64400; at most 6 (CanAdd main+0xEA53F0); add
+     main+0xEA5584(M, color, &{x, y-100}, &CStrId "", 0) as the marker dialog's main+0xEA5408 does (it saves them to the
+     scenario's blackboard MINIMAP:CustomMarkers); remove main+0xEA5A48(M, id)
+   - HUD (Eden Duo's write targets): the hide-HUD global main+0x72A01914 (1 = hidden) and its copy Game+0x1AE8; the
+     minimap's enable byte M+0xD63D90 (0 = hidden) */
+static Req *event_req(Buf *b);
+static void append(Req ***tail, Req *r);
+enum { D_GAME = 0x1CBA088, D_INPUT = 0x1CBA108, D_PROFILE = 0x1CBBF28, D_GAMMA = 0x1D09D58, D_RENDER = 0x1CBA0D0, D_STRTAB = 0x1CBA068 };
+#define D_HUD 0x72A01914ull
+enum { F_CSTRID = 0x3D4, F_SETGAMMA = 0xE04AAC, F_SETVIB = 0x74E3C, F_SECTION = 0x10472E0, F_TFLOAT = 0xABBC, F_TBOOL = 0xD228,
+       F_BBSET = 0x332C80, F_SAVEPROFILE = 0x1203854, F_MARK_ADD = 0xEA5584, F_MARK_DEL = 0xEA5A48 };
+enum { MM_SCENARIO = 0x110, MM_MAP = 0xD643F0, MM_COUNT = 0xD64400, MM_ENABLE = 0xD63D90, MARKER_LIMIT = 6 };
+#define GAMMA_MIN 1.2
+#define GAMMA_MAX 3.2
+#define GAMMA_DEFAULT 2.2
+#define GAMMA_STEP 0.1
+static int g_hide_cfg = 1;          /* config hide_hud: hide the HUD and minimap while a client is connected */
+
+static int rd64(uint64_t a, uint64_t *v) { *v = 0; return a && chk_guest_read(a, v, 8) == CHK_OK; }
+static int rd32(uint64_t a, uint32_t *v) { *v = 0; return a && chk_guest_read(a, v, 4) == CHK_OK; }
+static int rd8(uint64_t a, uint8_t *v) { *v = 0; return a && chk_guest_read(a, v, 1) == CHK_OK; }
+static uint64_t rdp(uint64_t a) { uint64_t v; return rd64(a, &v) ? v : 0; }   /* a pointer, 0 when unreadable */
+static uint64_t game_obj(void) { return rdp(rdp(g_main + D_GAME)); }
+static uint64_t minimap_mgr(void) { uint64_t g = game_obj(); return g ? rdp(g + 0x2228) : 0; }
+
+/* the options as the game has them now (any thread: reads only) */
+static int g_opt_valid, g_opt_rumble, g_opt_gamma_c;   /* atomic; gamma in hundredths */
+static int g_opt_force;             /* game thread: an option was set, read and send them now */
+static int opt_read(int *rumble, int *gamma_c) {
+  uint64_t in = rdp(rdp(g_main + D_INPUT)), gp = rdp(g_main + D_GAMMA); uint8_t r; float g;
+  if (!in || !gp || !rd8(in + 0x2209, &r) || chk_guest_read(gp + 0x24, &g, 4) != CHK_OK || !(g > 0.5f && g < 5.0f)) return 0;
+  *rumble = r != 0; *gamma_c = (int)(g * 100.0f + 0.5f); return 1; }
+static int options_event(Buf *b) {
+  if (!__atomic_load_n(&g_opt_valid, __ATOMIC_ACQUIRE)) return 0;
+  int gc = __atomic_load_n(&g_opt_gamma_c, __ATOMIC_ACQUIRE);
+  b_fmt(b, "{\"type\":\"event\",\"name\":\"options\",\"rumble\":%s,\"gamma\":%d.%02d,\"gamma_range\":[%.1f,%.1f,%.1f,%.1f]}",
+        __atomic_load_n(&g_opt_rumble, __ATOMIC_ACQUIRE) ? "true" : "false", gc / 100, gc % 100, GAMMA_MIN, GAMMA_MAX, GAMMA_DEFAULT, GAMMA_STEP);
+  return 1; }
+
+/* game calls (chk_frame only) */
+static int gcall(uint64_t off, uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3, uint64_t x4, const float *s0, uint64_t *ret) {
+  struct chk_call c; memset(&c, 0, sizeof c); c.struct_size = sizeof c; c.fn = g_main + off;
+  c.x[0] = x0; c.x[1] = x1; c.x[2] = x2; c.x[3] = x3; c.x[4] = x4;
+  if (s0) { uint32_t bits; memcpy(&bits, s0, 4); c.v[0] = bits; }
+  int rc = chk_guest_call(&c); if (ret) *ret = c.ret_x0;
+  if (rc != CHK_OK) glog("game call main+0x%llx failed (%d)", (unsigned long long)off, rc);
+  return rc == CHK_OK; }
+static uint64_t put(const void *p, size_t n) {   /* n bytes into the guest scratch area: its address, 0 when none */
+  uint64_t a = chk_guest_scratch(n); if (!a || chk_guest_write(a, p, n) != CHK_OK) return 0; return a; }
+static uint64_t cstrid(const char *str) {   /* the game's interned id of str (main+0x3D4, as the options screens do) */
+  uint64_t a = put(str, strlen(str) + 1), o = put("\0\0\0\0\0\0\0\0", 8), v;
+  if (!a || !o || !gcall(F_CSTRID, o, a, 1, 0, 0, NULL, NULL) || !rd64(o, &v)) return 0;
+  return v; }
+/* USER_DATA:<key> = value in the profile, then the profile saved: NULL, or why not */
+static const char *persist(const char *key, uint64_t type_fn, const void *value, size_t n) {
+  uint64_t P = rdp(rdp(g_main + D_PROFILE)), bb = P ? rdp(P + 0x2B0) : 0; uint8_t locked;
+  if (!bb) return "no profile";
+  uint64_t sec = cstrid("USER_DATA"), k = cstrid(key);
+  uint64_t secp = sec ? put(&sec, 8) : 0, keyp = k ? put(&k, 8) : 0, valp = put(value, n), sect, td;
+  if (!secp || !keyp || !valp) return "no scratch room";
+  if (!gcall(F_SECTION, bb, secp, 0, 0, 0, NULL, &sect) || !sect) return "no USER_DATA section";
+  if (!rd8(bb + 0xE8, &locked) || locked) return "the profile is locked";
+  if (!gcall(type_fn, 0, 0, 0, 0, 0, NULL, &td) || !td) return "no type";
+  uint64_t pair[2] = {td, valp}, pp = put(pair, 16);
+  if (!pp || !gcall(F_BBSET, sect, keyp, pp, 0, 0, NULL, NULL) || !gcall(F_SAVEPROFILE, P, 0, 0, 0, 0, NULL, NULL)) return "the game call failed";
+  return NULL; }
+
+static void broadcast(Buf *b, Req ***dt) { Req *e = event_req(b); if (e) append(dt, e); }
+static void opt_poll(Req ***dt, int force) {   /* every 30 frames, and after a change: an options event when it moved */
+  static unsigned n; int r, g;
+  if (!force && ++n % 30) return;
+  if (!opt_read(&r, &g)) { __atomic_store_n(&g_opt_valid, 0, __ATOMIC_RELEASE); return; }
+  if (__atomic_load_n(&g_opt_valid, __ATOMIC_ACQUIRE) && r == g_opt_rumble && g == g_opt_gamma_c) return;
+  __atomic_store_n(&g_opt_rumble, r, __ATOMIC_RELEASE); __atomic_store_n(&g_opt_gamma_c, g, __ATOMIC_RELEASE); __atomic_store_n(&g_opt_valid, 1, __ATOMIC_RELEASE);
+  Buf b = {0}; if (options_event(&b)) broadcast(&b, dt); else free(b.p); }
+
+/* one request, on the game thread: its answer or error goes into r->text (K_REPLY) */
+static void reply_error(Req *r, const char *code, const char *msg) {
+  Buf b = {0}; b_fmt(&b, "{\"type\":\"error\",\"id\":%llu,\"code\":", (unsigned long long)r->id); b_str(&b, code);
+  B_LIT(&b, ",\"message\":"); b_str(&b, msg); B_LIT(&b, "}"); r->text = b.p; r->kind = K_REPLY; }
+static void act(Req *r) {
+  Buf b = {0};
+  if (r->kind == K_MARK_ADD || r->kind == K_MARK_DEL) {
+    uint64_t mm = minimap_mgr(), scen = mm ? rdp(mm + MM_SCENARIO) : 0, np = scen ? rdp(scen + 0x10) : 0; uint32_t count; char live[32] = "";
+    if (!mm || !np || chk_guest_read(np, live, sizeof live - 1) != CHK_OK || !rd32(mm + MM_COUNT, &count) || count > 64) { reply_error(r, "not_ready", "no live map (title, loading or no game)"); return; }
+    live[sizeof live - 1] = 0;
+    if (r->kind == K_MARK_ADD) {
+      if (strcmp(live, r->area)) { char m[96]; snprintf(m, sizeof m, "markers go only into the live area, %s", live); reply_error(r, "wrong_area", m); return; }
+      if (count >= MARKER_LIMIT) { reply_error(r, "limit", "the area has 6 markers, the game's limit"); return; }
+      uint64_t tab = rdp(rdp(g_main + D_STRTAB)), empty = tab ? tab + 0x10 : 0, id;
+      float pos[2] = {(float)r->x, (float)r->y - 100.0f};   /* the game's add takes the box's bottom centre: y - 100 */
+      uint64_t ep = empty ? put(&empty, 8) : 0, pp = put(pos, 8);
+      if (!ep || !pp) { reply_error(r, "not_ready", "no string table or scratch room"); return; }
+      if (!gcall(F_MARK_ADD, mm, r->has_color ? r->color : 0, pp, ep, 0, NULL, &id)) { reply_error(r, "not_ready", "the game call failed"); return; }
+      uint32_t after; rd32(mm + MM_COUNT, &after);
+      glog("marker %u placed in %s at %.0f, %.0f (colour %llu): %u of %d", (unsigned)id, live, r->x, r->y, (unsigned long long)(r->has_color ? r->color : 0), after, MARKER_LIMIT);
+      b_fmt(&b, "{\"type\":\"place_marker\",\"id\":%llu,\"ok\":true,\"marker\":%u,\"area\":", (unsigned long long)r->id, (unsigned)id);
+      b_str(&b, live); b_fmt(&b, ",\"count\":%u,\"limit\":%d}", after, MARKER_LIMIT);
+    } else {
+      uint64_t keys = rdp(mm + MM_MAP + 8); uint32_t ids[64]; int found = 0;
+      if (count && (!keys || chk_guest_read(keys, ids, count * 4) != CHK_OK)) { reply_error(r, "not_ready", "cannot read the markers"); return; }
+      for (uint32_t k = 0; k < count; k++) if (ids[k] == r->marker) found = 1;
+      if (!found) { reply_error(r, "not_found", "no marker with that id in the live area"); return; }
+      if (!gcall(F_MARK_DEL, mm, r->marker, 0, 0, 0, NULL, NULL)) { reply_error(r, "not_ready", "the game call failed"); return; }
+      uint32_t after; rd32(mm + MM_COUNT, &after);
+      glog("marker %llu removed from %s: %u left", (unsigned long long)r->marker, live, after);
+      b_fmt(&b, "{\"type\":\"remove_marker\",\"id\":%llu,\"ok\":true,\"marker\":%llu,\"count\":%u}", (unsigned long long)r->id, (unsigned long long)r->marker, after);
+    }
+  } else {
+    const char *why = NULL;
+    if (!strcmp(r->name, "rumble")) {
+      uint64_t in = rdp(rdp(g_main + D_INPUT)); uint8_t on = r->value != 0;
+      if (!in) { reply_error(r, "not_ready", "no input manager"); return; }
+      if (!gcall(F_SETVIB, in, on, 0, 0, 0, NULL, NULL)) { reply_error(r, "not_ready", "the game call failed"); return; }
+      why = persist("RumbleTunable", F_TBOOL, &on, 1);
+      b_fmt(&b, "{\"type\":\"set_option\",\"id\":%llu,\"ok\":true,\"name\":\"rumble\",\"value\":%s,\"saved\":%s}", (unsigned long long)r->id, on ? "true" : "false", why ? "false" : "true");
+      glog("option rumble = %d (%s)", on, why ? why : "saved");
+    } else {
+      double v = r->value < GAMMA_MIN ? GAMMA_MIN : r->value > GAMMA_MAX ? GAMMA_MAX : r->value;
+      int tenths = (int)(v * 10.0 + 0.5); float g = (float)tenths / 10.0f; uint64_t game = game_obj();
+      if (!game || !rdp(rdp(g_main + D_RENDER))) { reply_error(r, "not_ready", "no game or renderer"); return; }
+      if (!gcall(F_SETGAMMA, game, 0, 0, 0, 0, &g, NULL)) { reply_error(r, "not_ready", "the game call failed"); return; }
+      why = persist("GammaValue", F_TFLOAT, &g, 4);
+      b_fmt(&b, "{\"type\":\"set_option\",\"id\":%llu,\"ok\":true,\"name\":\"gamma\",\"value\":%d.%d,\"saved\":%s}", (unsigned long long)r->id, tenths / 10, tenths % 10, why ? "false" : "true");
+      glog("option gamma = %d.%d (%s)", tenths / 10, tenths % 10, why ? why : "saved");
+    }
+    g_opt_force = 1;   /* chk_frame sends the options event after this answer */
+  }
+  r->text = b.p; r->kind = K_REPLY; }
+
+/* The HUD and the minimap, hidden while a client is connected (g_hide_cfg), every frame so a new scene's objects are
+   hidden at once; on the last disconnect (and at exit) the game's own values go back. While hidden, a value the game
+   writes itself is kept as the one to restore. */
+static struct { int active; uint8_t glob; uint64_t mm; uint8_t mm_on; } H;
+static void hud_set(int want) {
+  if (!g_can_act) return;
+  uint64_t gaddr = g_main + D_HUD, game = game_obj(), mm = game ? rdp(game + 0x2228) : 0; uint8_t v, one = 1, zero = 0;
+  if (want) {
+    if (!rd8(gaddr, &v)) return;
+    if (!H.active) { H.active = 1; H.glob = v; H.mm = 0; H.mm_on = 1; glog("hud: hidden while a companion is connected (game value %u)", v); }
+    else if (v != 1) H.glob = v;   /* the game changed it */
+    if (v != 1) chk_guest_write(gaddr, &one, 1);
+    if (game && rd8(game + 0x1AE8, &v) && v != 1) chk_guest_write(game + 0x1AE8, &one, 1);
+    if (mm && rd8(mm + MM_ENABLE, &v)) {
+      /* a 0 can be our own write (a manager seen before): only a non-zero value is surely the game's */
+      if (mm != H.mm) H.mm = mm;
+      if (v != 0) H.mm_on = v;
+      if (v != 0) chk_guest_write(mm + MM_ENABLE, &zero, 1); }
+  } else if (H.active) {
+    H.active = 0;
+    chk_guest_write(gaddr, &H.glob, 1);
+    if (game) chk_guest_write(game + 0x1AE8, &H.glob, 1);   /* the game mirrors the global into its object */
+    if (mm) chk_guest_write(mm + MM_ENABLE, &H.mm_on, 1);
+    glog("hud: restored (hide %u, minimap %u)", H.glob, H.mm_on);
+  } }
+
 /* one message from client i */
 static void handle(int i, const char *m, size_t n) {
-  J j = {m, m + n, 0}; char type[32] = ""; int has_id = 0; uint64_t id = 0; int has_ranges = 0;
+  J j = {m, m + n, 0}; char type[32] = "", page[16] = ""; int has_id = 0, has_page = 0; uint64_t id = 0; int has_ranges = 0;
   Req *q = calloc(1, sizeof *q); if (!q) { send_error(i, 0, 0, "busy", "out of memory"); return; }
   if (!j_ch(&j, '{')) { send_error(i, 0, 0, "bad_json", "a message is one JSON object"); free(q); return; }
   if (!j_ch(&j, '}')) for (;;) {
     char key[32]; j_str(&j, key, sizeof key); if (j.err || !j_ch(&j, ':')) { j.err = 1; break; }
     if (!strcmp(key, "type")) j_str(&j, type, sizeof type);
     else if (!strcmp(key, "id")) { if (j_u64(&j, &id)) has_id = 1; }
+    else if (!strcmp(key, "page")) { j_str(&j, page, sizeof page); has_page = 1; }
+    else if (!strcmp(key, "area")) j_str(&j, q->area, sizeof q->area);
+    else if (!strcmp(key, "name")) j_str(&j, q->name, sizeof q->name);
+    else if (!strcmp(key, "x")) q->has_x = j_num(&j, &q->x);
+    else if (!strcmp(key, "y")) q->has_y = j_num(&j, &q->y);
+    else if (!strcmp(key, "color")) q->has_color = j_u64(&j, &q->color);
+    else if (!strcmp(key, "marker")) q->has_marker = j_u64(&j, &q->marker);
+    else if (!strcmp(key, "value")) {
+      if (j_lit(&j, "true")) { q->value = 1; q->value_bool = 1; q->has_value = 1; }
+      else if (j_lit(&j, "false")) { q->value = 0; q->value_bool = 1; q->has_value = 1; }
+      else q->has_value = j_num(&j, &q->value); }
     else if (!strcmp(key, "ranges")) { has_ranges = 1;
       if (!j_ch(&j, '[')) { j.err = 1; break; }
       if (!j_ch(&j, ']')) for (;;) {
@@ -257,12 +463,35 @@ static void handle(int i, const char *m, size_t n) {
     if (!has_id) { send_error(i, 0, 0, "bad_request", "pause and resume need an integer id"); free(q); return; }
     if (g_cl[i].pending >= MAX_PENDING) { send_error(i, 1, id, "busy", "limits.max_pending requests already wait for a frame"); free(q); return; }
     q->kind = type[0] == 'p' ? K_PAUSE : K_RESUME;
-    hold(q->kind == K_PAUSE, "request");
+    static const char *const pages[] = {"map", "log", "samus", "options"}; const char *pg = NULL;
+    for (int k = 0; k < 4; k++) if (!strcmp(page, pages[k])) pg = pages[k];
+    if (q->kind == K_PAUSE && has_page && !pg) { send_error(i, 1, id, "bad_request", "page is map, log, samus or options"); free(q); return; }
+    q->page = pg ? pg : "map";
+    hold_page(q->kind == K_PAUSE, "request", q->kind == K_PAUSE ? q->page : NULL);
     q->hold_gen = __atomic_load_n(&g_hold_gen, __ATOMIC_ACQUIRE);
     q->client = i; q->gen = g_cl[i].gen; q->id = id; q->queued_ns = now_ns(); g_cl[i].pending++;
     pthread_mutex_lock(&g_lock); Req **t = &g_pending; while (*t) t = &(*t)->next; *t = q; pthread_mutex_unlock(&g_lock);
     return; }
-  if (strcmp(type, "read")) { send_error(i, has_id, id, "unknown_type", type[0] ? (g_can_pause ? "this server knows read, pause and resume" : "this server knows only read") : "no type"); free(q); return; }
+  if (g_can_act && (!strcmp(type, "place_marker") || !strcmp(type, "remove_marker") || !strcmp(type, "set_option"))) {
+    if (!has_id) { send_error(i, 0, 0, "bad_request", "a request needs an integer id"); free(q); return; }
+    const char *bad = NULL;
+    if (type[0] == 'p') { q->kind = K_MARK_ADD;
+      int ok = q->area[0] != 0; for (const char *c = q->area; *c; c++) if (!((*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '_')) ok = 0;
+      if (!ok) bad = "place_marker needs area: the scenario name, like s010_cave";
+      else if (!q->has_x || !q->has_y || q->x < -1e6 || q->x > 1e6 || q->y < -1e6 || q->y > 1e6) bad = "place_marker needs x and y: world units within 1e6";
+      else if (q->has_color && q->color > 4) bad = "color is 0..4"; }
+    else if (type[0] == 'r') { q->kind = K_MARK_DEL; if (!q->has_marker || q->marker > 0xFFFFFFFFu) bad = "remove_marker needs marker: the marker's id"; }
+    else { q->kind = K_OPTION;
+      if (!strcmp(q->name, "rumble")) { if (!q->has_value || !q->value_bool) bad = "rumble's value is true or false"; }
+      else if (!strcmp(q->name, "gamma")) { if (!q->has_value || q->value_bool) bad = "gamma's value is a number"; }
+      else bad = "name is rumble or gamma"; }
+    if (bad) { send_error(i, 1, id, "bad_request", bad); free(q); return; }
+    if (g_cl[i].pending >= MAX_PENDING) { send_error(i, 1, id, "busy", "limits.max_pending requests already wait for a frame"); free(q); return; }
+    snprintf(q->type, sizeof q->type, "%s", type);
+    q->client = i; q->gen = g_cl[i].gen; q->id = id; q->queued_ns = now_ns(); g_cl[i].pending++;
+    pthread_mutex_lock(&g_lock); Req **t = &g_pending; while (*t) t = &(*t)->next; *t = q; pthread_mutex_unlock(&g_lock);
+    return; }
+  if (strcmp(type, "read")) { send_error(i, has_id, id, "unknown_type", type[0] ? (g_can_pause ? "this server knows read, pause, resume and (caps) place_marker, remove_marker, set_option" : "this server knows only read") : "no type"); free(q); return; }
   if (!has_id) { send_error(i, 0, 0, "bad_request", "read needs an integer id"); free(q); return; }
   if (!has_ranges || !q->n) { send_error(i, 1, id, "bad_request", "read needs ranges: [[addr, len], ...], at least one"); free(q); return; }
   if (q->n > MAX_RANGES) { send_error(i, 1, id, "too_large", "more ranges than limits.max_ranges"); free(q); return; }
@@ -299,11 +528,14 @@ static void accept_one(void) {
   if (i == MAX_CLIENTS) { static const char m[] = "{\"type\":\"error\",\"id\":null,\"code\":\"busy\",\"message\":\"limits.max_clients are connected\"}";
     Buf b = {0}; b_add(&b, m, sizeof m - 1);
     uint8_t h[4] = {(uint8_t)b.n, (uint8_t)(b.n >> 8), 0, 0}; (void)!send(fd, h, 4, MSG_NOSIGNAL | MSG_DONTWAIT); (void)!send(fd, b.p, b.n, MSG_NOSIGNAL | MSG_DONTWAIT); free(b.p); close(fd); return; }
-  g_cl[i].fd = fd; send_hello(i);
-  if (g_can_pause) {   /* the hold state now, so a client that connects while held knows it */
-    Buf b = {0}; b_fmt(&b, "{\"type\":\"event\",\"name\":\"paused\",\"paused\":%s,\"time_ns\":%llu,\"cause\":\"connect\"}",
-                       __atomic_load_n(&g_paused_seen, __ATOMIC_ACQUIRE) ? "true" : "false", (unsigned long long)now_ns());
-    cl_queue(i, &b); free(b.p); }
+  g_cl[i].fd = fd; __atomic_add_fetch(&g_nclients, 1, __ATOMIC_ACQ_REL); send_hello(i);
+  if (g_can_pause) {   /* the hold state now, so a client that connects while held knows it (and its page) */
+    int held = __atomic_load_n(&g_paused_seen, __ATOMIC_ACQUIRE);
+    Buf b = {0}; b_fmt(&b, "{\"type\":\"event\",\"name\":\"paused\",\"paused\":%s,\"time_ns\":%llu,\"cause\":\"connect\"",
+                       held ? "true" : "false", (unsigned long long)now_ns());
+    if (held) b_fmt(&b, ",\"page\":\"%s\"", __atomic_load_n(&g_page, __ATOMIC_ACQUIRE));
+    B_LIT(&b, "}"); cl_queue(i, &b); free(b.p); }
+  if (g_can_act) { Buf b = {0}; if (options_event(&b)) cl_queue(i, &b); free(b.p); }   /* draft 2: the options now */
   cl_flush(i); }
 
 static void *server(void *u) {
@@ -332,7 +564,9 @@ static void *server(void *u) {
         if (g_cl[i].fd >= 0) cl_flush(i); } } } }
 
 /* ---------------------------------------------------------------- layer 0 entry points */
-static void cleanup(void) { if (g_listen >= 0 && g_path[0]) unlink(g_path); }
+static void cleanup(void) {
+  if (H.active) { hud_set(0); glog("hud: restored at exit"); }   /* unload: the game's own HUD values go back */
+  if (g_listen >= 0 && g_path[0]) unlink(g_path); }
 static int fail(const char *what) { fprintf(stderr, "chk_socket: %s (errno %d)\n", what, errno); return 1; }
 static uint64_t env_u64(const char *name, uint64_t def, uint64_t max) {
   const char *e = getenv(name); if (!e || !*e) return def;
@@ -344,6 +578,53 @@ static uint64_t env_u64(const char *name, uint64_t def, uint64_t max) {
 static int g_tap_mode = 1;
 static uint64_t g_chord, g_resume = (1u << 1) | (1u << 10) | (1u << 11);   /* npad bits: resume with B, + or - */
 static uint64_t g_chord_ns = 500000000ull, g_tap_ns = 350000000ull;
+/* Draft 2: the module's own settings, chk_socket.ini in its folder (key = value lines, # comments), so the look and the
+   HUD change without a build:
+     overlay_dim     the PAUSE overlay's black, 0..100 % (default 58)
+     overlay_image   a PAM file (P7, RGB_ALPHA, MAXVAL 255) in the folder drawn for PAUSE (default pause.pam; none:
+                     the runtime's PAUSE text). Made from the player's own game files, never shipped
+     overlay_height  the image's height as a fraction of the screen's (default 0: its pixels at 1080 lines)
+     overlay_text    1: the runtime's PAUSE text when there is no image (default 1)
+     hide_hud        1: hide the game's HUD and minimap while a client is connected (default 1)
+     minus_tap       1: a tap of - alone pauses on the options page (default 1) */
+static int g_minus_tap = 1;
+static void config_load(const char *dir) {
+  char path[4200], line[512], image[256] = "pause.pam"; double dim = 58, height = 0; int text = 1;
+  snprintf(path, sizeof path, "%s/chk_socket.ini", dir);
+  FILE *f = fopen(path, "r");
+  if (f) {
+    while (fgets(line, sizeof line, f)) {
+      char *h = strchr(line, '#'); if (h) *h = 0;
+      char *eq = strchr(line, '='); if (!eq) continue; *eq = 0;
+      char *k = line, *v = eq + 1; while (*k == ' ' || *k == '\t') k++; while (*v == ' ' || *v == '\t') v++;
+      for (char *e = k + strlen(k); e > k && (e[-1] == ' ' || e[-1] == '\t'); ) *--e = 0;
+      for (char *e = v + strlen(v); e > v && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\n' || e[-1] == '\r'); ) *--e = 0;
+      char *end; double num = strtod(v, &end); int isnum = *v && !*end;
+      if (!strcmp(k, "overlay_dim") && isnum && num >= 0 && num <= 100) dim = num;
+      else if (!strcmp(k, "overlay_height") && isnum && num >= 0 && num <= 1) height = num;
+      else if (!strcmp(k, "overlay_text") && isnum) text = num != 0;
+      else if (!strcmp(k, "overlay_image") && !strchr(v, '/') && strlen(v) < sizeof image) snprintf(image, sizeof image, "%s", v);
+      else if (!strcmp(k, "hide_hud") && isnum) g_hide_cfg = num != 0;
+      else if (!strcmp(k, "minus_tap") && isnum) g_minus_tap = num != 0;
+      else glog("%s: %s = %s ignored", path, k, v); }
+    fclose(f); }
+  if (!chk_overlay_set) return;
+  struct chk_overlay o; memset(&o, 0, sizeof o); o.struct_size = sizeof o; o.dim = (uint32_t)(dim * 2.55 + 0.5); o.text = (uint32_t)text; o.height = (float)height;
+  uint8_t *px = NULL;
+  if (image[0]) {   /* PAM: P7, then WIDTH, HEIGHT, DEPTH 4, MAXVAL 255, TUPLTYPE RGB_ALPHA, ENDHDR */
+    snprintf(path, sizeof path, "%s/%s", dir, image);
+    FILE *g = fopen(path, "rb"); unsigned w = 0, hh = 0, depth = 0, maxv = 0; int ok = 0;
+    if (g && fgets(line, sizeof line, g) && !strncmp(line, "P7", 2)) {
+      while (fgets(line, sizeof line, g)) {
+        if (!strncmp(line, "ENDHDR", 6)) { ok = 1; break; }
+        sscanf(line, "WIDTH %u", &w); sscanf(line, "HEIGHT %u", &hh); sscanf(line, "DEPTH %u", &depth); sscanf(line, "MAXVAL %u", &maxv); } }
+    if (ok && w && hh && w <= 4096 && hh <= 4096 && depth == 4 && maxv == 255 && (px = malloc((size_t)w * hh * 4)) && fread(px, 4, (size_t)w * hh, g) == (size_t)w * hh) {
+      o.w = w; o.h = hh; o.rgba = px; }
+    else if (g || strcmp(image, "pause.pam")) glog("%s: not a %s image (PAM RGB_ALPHA, MAXVAL 255): the PAUSE text instead", path, g ? "readable" : "found");
+    if (g) fclose(g); }
+  int rc = chk_overlay_set(&o); free(px);
+  glog("overlay: dim %.0f %%, %s (%d)", dim, o.w ? "the image" : text ? "the PAUSE text" : "no text", rc); }
+
 int chk_module_load(const struct chk_runtime_info *info) {
   if (!info || info->abi_version < 1 || info->struct_size < sizeof(struct chk_runtime_info)) return 2;
   g_ri = info;
@@ -353,7 +634,11 @@ int chk_module_load(const struct chk_runtime_info *info) {
   { const char *m = getenv("CHK_PAUSE_MODE");
     if (m && *m && strcmp(m, "tap") && strcmp(m, "hold")) fprintf(stderr, "chk_socket: CHK_PAUSE_MODE=%s ignored (tap or hold)\n", m);
     else if (m && !strcmp(m, "hold")) g_tap_mode = 0; }
-  g_chord = env_u64("CHK_PAUSE_BUTTONS", g_tap_mode ? 1u << 10 : 1u << 11, 0xFFFF);   /* + to tap, - to hold; 0: none (requests only) */
+  { Dl_info dl; char md[4096];   /* the module's settings, from its folder */
+    if (dladdr((void *)fail, &dl) && dl.dli_fname && strchr(dl.dli_fname, '/') && strlen(dl.dli_fname) < sizeof md) {
+      snprintf(md, sizeof md, "%s", dl.dli_fname); *strrchr(md, '/') = 0; config_load(md); } }
+  g_can_act = info->abi_version >= 3 && g_main && chk_guest_write && chk_guest_call && chk_guest_scratch;
+  g_chord = env_u64("CHK_PAUSE_BUTTONS", g_tap_mode ? (1u << 10) | (g_minus_tap ? 1u << 11 : 0) : 1u << 11, 0xFFFF);   /* + (and -) to tap, - to hold; 0: none (requests only) */
   g_tap_ns = env_u64("CHK_PAUSE_TAP_MS", 350, 5000) * 1000000ull;
   g_chord_ns = env_u64("CHK_PAUSE_HOLD_MS", 500, 10000) * 1000000ull;
   g_resume = env_u64("CHK_RESUME_BUTTONS", g_resume, 0xFFFF);   /* 0: no button resumes */
@@ -432,20 +717,26 @@ void chk_frame(const struct chk_frame_info *f) {
     __atomic_store_n(&g_paused_seen, (int)f->paused, __ATOMIC_RELEASE);
     Buf b = {0}; b_fmt(&b, "{\"type\":\"event\",\"name\":\"paused\",\"paused\":%s,\"frame\":%llu,\"time_ns\":%llu,\"cause\":", f->paused ? "true" : "false",
                        (unsigned long long)f->frame, (unsigned long long)f->time_ns);
-    b_str(&b, __atomic_load_n(&g_cause, __ATOMIC_ACQUIRE)); B_LIT(&b, "}");
+    b_str(&b, __atomic_load_n(&g_cause, __ATOMIC_ACQUIRE));
+    if (f->paused) b_fmt(&b, ",\"page\":\"%s\"", __atomic_load_n(&g_page, __ATOMIC_ACQUIRE));
+    B_LIT(&b, "}");
     Req *e = event_req(&b); if (e) append(&dt, e); }
   Req *q = NULL; int wake = g_hold != NULL;
   if (!pthread_mutex_trylock(&g_lock)) { q = g_pending; g_pending = NULL; hand_over(g_hold); g_hold = NULL; pthread_mutex_unlock(&g_lock); }
   else wake = 0;
   { Req **t = &g_waiting; while (*t) t = &(*t)->next; *t = q; q = g_waiting; g_waiting = NULL; }   /* earlier first */
-  Req **wt = &g_waiting; int reads = 0;
+  Req **wt = &g_waiting; int reads = 0, acted = 0;
   unsigned gen = __atomic_load_n(&g_hold_gen, __ATOMIC_ACQUIRE);
   for (Req *r = q, *n; r; r = n) { n = r->next;
+    if (r->kind >= K_MARK_ADD) {   /* draft 2: one game-side request per frame, the rest wait */
+      if (acted) { append(&wt, r); continue; }
+      acted = 1; act(r); append(&dt, r); continue; }
     if (r->kind == K_READ) { size_t off = 0; reads = 1;
       for (uint32_t k = 0; k < r->n; k++) { r->rc[k] = chk_guest_read(r->addr[k], r->data + off, r->len[k]); off += r->len[k]; }
       append(&dt, r); continue; }
     if ((r->kind == K_PAUSE) == (f->paused != 0) || r->hold_gen != gen) { r->paused_now = f->paused != 0; append(&dt, r); }
     else append(&wt, r); }
+  if (g_can_act) { hud_set(g_hide_cfg && __atomic_load_n(&g_nclients, __ATOMIC_ACQUIRE) > 0); opt_poll(&dt, g_opt_force); g_opt_force = 0; }
   uint64_t cost = now_ns() - t0;
   if (reads) {
     static int stats = -1; if (stats < 0) stats = getenv("CHK_SOCKET_STATS") != NULL;
@@ -491,43 +782,46 @@ static const char *game_busy(void) {
   return NULL; }
 void chk_input(struct chk_input *in) {
   if (!g_can_pause) return;
-  static uint64_t prev, down_ns[16], own_t0, tap_until, tap_bits, latch; static int owning, fired, handed, need_release, was_want, was_held;
+  static uint64_t prev, down_ns[16], own_t0, tap_until, tap_bits, latch, own; static int owning, fired, handed, need_release, was_want, was_held;
   static int32_t plx, ply, prx, pry;
   uint64_t cur = in->buttons, now = in->time_ns, pressed = cur & ~prev, released = prev & ~cur;
   for (int k = 0; k < 16; k++) { if (pressed >> k & 1) down_ns[k] = now; else if (!(cur >> k & 1)) down_ns[k] = 0; }
   int want = __atomic_load_n(&g_want, __ATOMIC_ACQUIRE);
   int menu = ov_is_open ? ov_is_open() != 0 : 0;
-  uint64_t others = cur & ~g_chord & 0xFFFF;   /* any other button (the sticks do not count) */
   if (!want) {
     if (was_want) { latch |= cur; owning = 0; }   /* resumed: what is held now stays hidden until let go */
-    /* the chord arms only on a press of its buttons alone, with the menu closed, and when the game would get it
-       (not a skippable cutscene's hold -) */
-    if (g_chord && !owning && (pressed & g_chord) && (in->game_buttons & pressed & g_chord)) {
+    /* a trigger arms only on a press of its button alone (tap: + or -; hold: the chord's buttons), with the menu
+       closed, and when the game would get it (not a skippable cutscene's hold -) */
+    uint64_t trig = pressed & g_chord;
+    if (g_chord && !owning && trig && (in->game_buttons & trig)) {
+      uint64_t bit = g_tap_mode ? trig & (~trig + 1) : g_chord;   /* tap: one button (the lowest when both) */
+      uint64_t others = cur & ~bit & 0xFFFF;
       const char *busy = NULL;
       if (others || menu) glog("pause %s not armed: %s", g_tap_mode ? "tap" : "chord", menu ? "the menu is open" : "other buttons are held (to the game as usual)");
-      else if (g_tap_mode && (busy = game_busy())) glog("pause tap not armed: %s (+ to the game)", busy);
-      else { owning = 1; fired = 0; handed = 0; own_t0 = now; glog("pause %s armed (buttons 0x%llx)", g_tap_mode ? "tap" : "chord", (unsigned long long)g_chord); } }
+      else if (g_tap_mode && (busy = game_busy())) glog("pause tap not armed: %s (0x%llx to the game)", busy, (unsigned long long)bit);
+      else { owning = 1; fired = 0; handed = 0; own_t0 = now; own = bit; glog("pause %s armed (buttons 0x%llx)", g_tap_mode ? "tap" : "chord", (unsigned long long)own); } }
     if (owning && !fired && !handed) {
-      uint64_t ms = (now - own_t0) / 1000000ull;
+      uint64_t ms = (now - own_t0) / 1000000ull, others = cur & ~own & 0xFFFF;   /* any other button (not the sticks) */
       if (others || menu) {   /* another button (the menu's - and + among them): not a pause; the game gets it from now */
         owning = 0;
         glog("pause %s cancelled after %llu ms: %s (buttons 0x%llx go to the game)", g_tap_mode ? "tap" : "chord", (unsigned long long)ms,
              menu ? "the menu opened" : "another button was pressed", (unsigned long long)cur);
-      } else if (g_tap_mode && !(cur & g_chord)) {
+      } else if (g_tap_mode && !(cur & own)) {
         owning = 0;
-        if (now - own_t0 <= g_tap_ns) { need_release = 0; hold(1, "tap"); want = 1; glog("pause tap (%llu ms): holding the game", (unsigned long long)ms); }
-        else { tap_bits = g_chord; tap_until = now + 120000000ull;   /* let go between the window's end and this poll */
+        if (now - own_t0 <= g_tap_ns) { need_release = 0; hold_page(1, "tap", own == (1u << 11) ? "options" : "map"); want = 1;
+          glog("pause tap of 0x%llx (%llu ms): holding the game", (unsigned long long)own, (unsigned long long)ms); }
+        else { tap_bits = own; tap_until = now + 120000000ull;   /* let go between the window's end and this poll */
           glog("pause tap: released after %llu ms, past the window: a press to the game", (unsigned long long)ms); }
       } else if (g_tap_mode && now - own_t0 > g_tap_ns) {
         handed = 1; glog("pause tap: held past %llu ms, a press to the game until release", (unsigned long long)(g_tap_ns / 1000000ull));
-      } else if (!g_tap_mode && (cur & g_chord) == g_chord && now - own_t0 >= g_chord_ns) {
+      } else if (!g_tap_mode && (cur & own) == own && now - own_t0 >= g_chord_ns) {
         fired = 1; need_release = 1; hold(1, "chord"); want = 1;
         glog("pause chord fired after %llu ms: holding the game", (unsigned long long)ms);
-      } else if (!g_tap_mode && !(cur & g_chord)) {
-        owning = 0; tap_bits = g_chord; tap_until = now + 120000000ull;
+      } else if (!g_tap_mode && !(cur & own)) {
+        owning = 0; tap_bits = own; tap_until = now + 120000000ull;
         glog("pause chord released after %llu ms: a press to the game", (unsigned long long)ms); } }
-    if (handed && !(cur & g_chord)) { handed = 0; owning = 0; }
-    else if (owning && !(cur & g_chord)) owning = 0;
+    if (handed && !(cur & own)) { handed = 0; owning = 0; }
+    else if (owning && !(cur & own)) owning = 0;
   } else {
     if (!was_want && !owning) need_release = 0;   /* paused by a request: any new press counts */
     owning = 0;
@@ -536,8 +830,8 @@ void chk_input(struct chk_input *in) {
     else if (pressed & g_resume) { hold(0, "button"); want = 0; latch |= cur; glog("resume button: resumed"); } }
   was_want = want;
   uint64_t gb = in->game_buttons;
-  if ((owning && !handed) || fired) gb &= ~g_chord;   /* handed: + held past the tap window goes to the game */
-  if (fired && !(cur & g_chord)) fired = 0;
+  if ((owning && !handed) || fired) gb &= ~own;   /* handed: a trigger held past the tap window goes to the game */
+  if (fired && !(cur & own)) fired = 0;
   if (tap_until && now < tap_until) gb |= tap_bits; else tap_until = 0;
   latch &= cur; gb &= ~latch;
   in->game_buttons = gb;

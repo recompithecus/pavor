@@ -1,0 +1,239 @@
+/* chk_socket without the game (draft 2): stands in for an ABI 3 runtime over a small fake guest, loads the module, and
+   checks the triggers, the pages, the HUD hide and restore, markers and options through the module's own socket.
+   Build and run (companion/test/run.sh does both):
+     cc -O2 -Wall -rdynamic chk_socket_test.c -ldl -lpthread -o chk_socket_test
+     ./chk_socket_test <folder holding chk_socket.so>      (XDG_RUNTIME_DIR unset: the socket goes in that folder)
+   The fake guest has Metroid Dread 2.1.0's layout only where the module reads or writes. */
+#define _GNU_SOURCE 1
+#include "../../runtime/companion.h"
+#include <dlfcn.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MAIN 0x8005000ull
+static struct chk_module_base mods[1] = {{"main", MAIN, 0x80000000ull, {0x64, 0x67, 0x61, 0xF6, 0x43, 0xAF, 0xEB, 0xB3}}};
+static struct chk_runtime_info ri = {sizeof ri, 3, "SwitchRecomp", "test", "Metroid Dread", 0x010093801237C000ull, {0x64}, 0, 1ull << 37, 1, mods};
+const struct chk_runtime_info *chk_runtime_info(void) { return &ri; }
+
+/* ---------------------------------------------------------------- the fake guest: regions of bytes */
+typedef struct { uint64_t a, n; uint8_t *p; } Region;
+static Region R[64]; static int NR; static int read_fail;
+static pthread_mutex_t mem_lk = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t *region(uint64_t a, uint64_t n) { R[NR].a = a; R[NR].n = n; R[NR].p = calloc(1, n); return R[NR++].p; }
+static uint8_t *at(uint64_t a, uint64_t n) { for (int i = 0; i < NR; i++) if (a >= R[i].a && a + n <= R[i].a + R[i].n) return R[i].p + (a - R[i].a); return NULL; }
+static void put64(uint64_t a, uint64_t v) { memcpy(at(a, 8), &v, 8); }
+static void put32(uint64_t a, uint32_t v) { memcpy(at(a, 4), &v, 4); }
+static void put8(uint64_t a, uint8_t v) { *at(a, 1) = v; }
+static uint8_t get8(uint64_t a) { return *at(a, 1); }
+int chk_guest_read(uint64_t a, void *b, size_t n) {
+  pthread_mutex_lock(&mem_lk); uint8_t *p = read_fail ? NULL : at(a, n); if (p) memcpy(b, p, n); pthread_mutex_unlock(&mem_lk);
+  return p ? CHK_OK : CHK_ERR_UNMAPPED; }
+static int writes;
+int chk_guest_write(uint64_t a, const void *b, size_t n) {
+  pthread_mutex_lock(&mem_lk); uint8_t *p = at(a, n); if (p) { memcpy(p, b, n); writes++; } pthread_mutex_unlock(&mem_lk);
+  return p ? CHK_OK : CHK_ERR_UNMAPPED; }
+static int in_frame; static uint64_t scratch_used;
+#define SCR 0x9000000ull
+uint64_t chk_guest_scratch(size_t n) { if (!in_frame) return 0; n = (n + 15) & ~(size_t)15; if (scratch_used + n > 16384) return 0; scratch_used += n; return SCR + 16384 - scratch_used; }
+
+/* addresses (main + offset, as the module has them) */
+#define GAME 0x20000ull
+#define MM 0x1000000ull
+#define MM2 0x3000000ull
+#define INPUT 0x40000ull
+#define GAMMAG 0x50000ull
+#define PROFILE 0x60000ull
+#define STRTAB 0x70000ull
+static uint32_t ids[16], nids, next_id = 1; static int saves, bbsets; static char last_key[32];
+static uint64_t mm_now = MM;
+static uint64_t cstr_of(const char *s) { uint64_t h = 0xA0000; for (; *s; s++) h = h * 31 + (uint8_t)*s; return 0x100000000ull + (h & 0xFFFFF0); }
+static char strs[16][32]; static int nstrs;
+int chk_guest_call(struct chk_call *c) {
+  if (!in_frame) return CHK_ERR_STATE;
+  uint64_t off = c->fn - MAIN; c->ret_x0 = 0;
+  if (off == 0x3D4) {   /* CStrId(out, str, 1) */
+    char s[32] = ""; chk_guest_read(c->x[1], s, 31); uint64_t v = cstr_of(s); chk_guest_write(c->x[0], &v, 8);
+    if (nstrs < 16) snprintf(strs[nstrs++], 32, "%s", s); }
+  else if (off == 0x74E3C) put8(INPUT + 0x2209, (uint8_t)(c->x[1] & 1));
+  else if (off == 0xE04AAC) { float g; uint32_t bits = (uint32_t)c->v[0]; memcpy(&g, &bits, 4); memcpy(at(GAMMAG + 0x24, 4), &g, 4); }
+  else if (off == 0x10472E0) c->ret_x0 = 0x7000;
+  else if (off == 0xABBC || off == 0xD228) c->ret_x0 = 0x7100;
+  else if (off == 0x332C80) { bbsets++; uint64_t k; chk_guest_read(c->x[1], &k, 8); last_key[0] = 0;
+    for (int i = 0; i < nstrs; i++) if (cstr_of(strs[i]) == k) memcpy(last_key, strs[i], sizeof last_key); }
+  else if (off == 0x1203854) saves++;
+  else if (off == 0xEA5584) { if (nids < 16) ids[nids++] = next_id; c->ret_x0 = next_id++;
+    put64(mm_now + 0xD643F0 + 8, 0x80000); memcpy(at(0x80000, 64), ids, 64); put32(mm_now + 0xD64400, nids); }
+  else if (off == 0xEA5A48) { for (uint32_t i = 0; i < nids; i++) if (ids[i] == c->x[1]) { memmove(ids + i, ids + i + 1, (nids - i - 1) * 4); nids--; break; }
+    memcpy(at(0x80000, 64), ids, 64); put32(mm_now + 0xD64400, nids); }
+  else return CHK_ERR_ARGS;
+  return CHK_OK; }
+static int ov_dim = -1, ov_w;
+int chk_overlay_set(const struct chk_overlay *o) { ov_dim = (int)o->dim; ov_w = (int)o->w; return CHK_OK; }
+static int held, menu;
+void chk_hold(int on) { held = on; }
+int ov_is_open(void) { return menu; }
+void logf_(int lvl, const char *f, ...) { (void)lvl; va_list a; va_start(a, f); printf("    log: "); vprintf(f, a); va_end(a); }
+__attribute__((weak)) void chk_frame(const struct chk_frame_info *i) { (void)i; }
+__attribute__((weak)) int chk_module_load(const struct chk_runtime_info *i) { (void)i; return 0; }
+
+static void mm_make(uint64_t m, const char *scen) {   /* a CMinimapManager with the scenario's name and no markers */
+  region(m + 0x110, 8); region(m + 0xD63D90, 1); region(m + 0xD643F0, 24); region(m + 0xD64400, 4);
+  uint64_t sid = m + 0x500000; region(sid, 0x18); uint64_t name = m + 0x600000; strcpy((char *)region(name, 32), scen);
+  put64(m + 0x110, sid); put64(sid + 0x10, name); put8(m + 0xD63D90, 1); }
+static void guest_make(void) {
+  region(MAIN + 0x1CBA088, 8); region(MAIN + 0x1CBA0F0, 8); region(MAIN + 0x1CBA108, 8); region(MAIN + 0x1CBBF28, 8);
+  region(MAIN + 0x1D09D58, 8); region(MAIN + 0x1CBA0D0, 8); region(MAIN + 0x1CBA068, 8); region(MAIN + 0x72A01914, 1);
+  region(0x1000, 8); put64(MAIN + 0x1CBA088, 0x1000); put64(0x1000, GAME);
+  region(GAME, 0x3000); put64(GAME + 0x2228, MM);
+  region(0x3000, 8); region(0x4000, 0x60); put64(MAIN + 0x1CBA0F0, 0x3000); put64(0x3000, 0x4000);   /* no cutscene */
+  region(0x5000, 8); region(INPUT, 0x2210); put64(MAIN + 0x1CBA108, 0x5000); put64(0x5000, INPUT); put8(INPUT + 0x2209, 1);
+  region(GAMMAG, 0x30); put64(MAIN + 0x1D09D58, GAMMAG); float g = 2.2f; memcpy(at(GAMMAG + 0x24, 4), &g, 4);
+  region(0x6000, 8); region(PROFILE, 0x300); put64(MAIN + 0x1CBBF28, 0x6000); put64(0x6000, PROFILE); put64(PROFILE + 0x2B0, 0x6800); region(0x6800, 0x100);
+  region(0x6100, 8); region(0x6200, 8); put64(MAIN + 0x1CBA0D0, 0x6100); put64(0x6100, 0x6200);
+  region(0x6300, 8); region(STRTAB, 0x20); put64(MAIN + 0x1CBA068, 0x6300); put64(0x6300, STRTAB);
+  region(SCR, 16384); region(0x80000, 64);
+  mm_make(MM, "s010_cave"); }
+
+/* ---------------------------------------------------------------- driving the module */
+static void (*in_fn)(struct chk_input *); static void (*frame_fn)(const struct chk_frame_info *);
+static uint64_t t = 1000000000ull, frameno = 100;
+static void frame(void) { struct chk_frame_info f = {sizeof f, (uint32_t)held, frameno++, t, 1}; in_frame = 1; scratch_used = 0; frame_fn(&f); in_frame = 0; }
+static uint64_t pad(uint64_t b, int ms) {   /* hold b for ms, a poll and a frame every 16 ms: what the game got last */
+  uint64_t g = 0;
+  for (int k = 0; k < ms; k += 16) { struct chk_input in = {sizeof in, (uint32_t)held, t, b, 0, 0, 0, 0, b, 0, 0, 0, 0};
+    in_fn(&in); g = held ? 0 : in.game_buttons; t += 16000000ull; frame(); }
+  return g; }
+static void frames(int n) { for (int i = 0; i < n; i++) { usleep(2000); frame(); } }
+
+/* a client */
+static int cl_connect(const char *path) {
+  int fd = socket(AF_UNIX, SOCK_STREAM, 0); struct sockaddr_un a = {0}; a.sun_family = AF_UNIX; snprintf(a.sun_path, sizeof a.sun_path, "%s", path);
+  if (connect(fd, (struct sockaddr *)&a, sizeof a)) { perror("connect"); exit(2); }
+  struct timeval tv = {0, 200000}; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); return fd; }
+static void cl_send(int fd, const char *json) { uint32_t L = (uint32_t)strlen(json); (void)!write(fd, &L, 4); (void)!write(fd, json, L); }
+static char msg[65536];
+static int cl_recv(int fd) {   /* one message into msg, 0 on time-out (frames run meanwhile) */
+  uint32_t L; size_t got = 0;
+  for (int tries = 0; got < 4 && tries < 10; tries++) { ssize_t r = recv(fd, (char *)&L + got, 4 - got, 0); if (r > 0) got += (size_t)r; else frames(1); }
+  if (got < 4 || L >= sizeof msg) return 0;
+  got = 0; while (got < L) { ssize_t r = recv(fd, msg + got, L - got, 0); if (r <= 0) return 0; got += (size_t)r; }
+  msg[L] = 0; return 1; }
+static int cl_until(int fd, const char *needle) {   /* messages until one holds needle */
+  for (int k = 0; k < 12; k++) { if (!cl_recv(fd)) { frames(2); continue; } if (strstr(msg, needle)) return 1; }
+  return 0; }
+
+static int fails;
+#define CHECK(c, what) do { int ok_ = (c); printf("  %s: %s\n", ok_ ? "PASS" : "FAIL", what); fails += !ok_; } while (0)
+static void at_exit_check(void) {   /* registered before the module's own handler, so it runs after it */
+  int ok = get8(MAIN + 0x72A01914) == 0 && get8(GAME + 0x1AE8) == 0 && get8(MM + 0xD63D90) == 1;
+  printf("X1 exit with a client connected\n  %s: the HUD and minimap are restored at exit\n", ok ? "PASS" : "FAIL");
+  if (!ok) _exit(1); }
+
+int main(int argc, char **argv) {
+  if (argc < 2) return 2;
+  setvbuf(stdout, NULL, _IONBF, 0);
+  guest_make();
+  char so[4096], sock[4200]; snprintf(so, sizeof so, "%s/chk_socket.so", argv[1]); snprintf(sock, sizeof sock, "%s/010093801237C000.sock", argv[1]);
+  unsetenv("XDG_RUNTIME_DIR");
+  atexit(at_exit_check);
+  void *h = dlopen(so, RTLD_NOW | RTLD_LOCAL); if (!h) { puts(dlerror()); return 2; }
+  int (*ld)(const struct chk_runtime_info *) = (int (*)(const struct chk_runtime_info *))dlsym(h, "chk_module_load");
+  in_fn = (void (*)(struct chk_input *))dlsym(h, "chk_input"); frame_fn = (void (*)(const struct chk_frame_info *))dlsym(h, "chk_frame");
+  if (!ld || !in_fn || !frame_fn || ld(&ri)) return 3;
+  uint64_t g;
+  puts("C0 the config: overlay_dim 60, no image");
+  CHECK(ov_dim == 153 && ov_w == 0, "chk_overlay_set got dim 153/255 and no image");
+
+  puts("H0 no client: the HUD is the game's"); frames(3);
+  CHECK(get8(MAIN + 0x72A01914) == 0 && get8(MM + 0xD63D90) == 1 && get8(GAME + 0x1AE8) == 0, "nothing written");
+  puts("H1 a client connects: hello, the options event, the HUD hidden");
+  int c = cl_connect(sock);
+  CHECK(cl_recv(c) && strstr(msg, "\"hello\"") && strstr(msg, "\"options\",\"markers\",\"hud\""), "hello caps has options, markers, hud");
+  CHECK(cl_until(c, "\"name\":\"options\"") && strstr(msg, "\"rumble\":true") && strstr(msg, "\"gamma\":2.20") && strstr(msg, "\"gamma_range\":[1.2,3.2,2.2,0.1]"), "options event: rumble true, gamma 2.20, range");
+  frames(2);
+  CHECK(get8(MAIN + 0x72A01914) == 1 && get8(GAME + 0x1AE8) == 1 && get8(MM + 0xD63D90) == 0, "HUD global 1, game copy 1, minimap 0");
+  puts("H2 a new scene: a new minimap manager is hidden at once");
+  mm_make(MM2, "s020_magma"); put64(GAME + 0x2228, MM2); put8(GAME + 0x1AE8, 0); frames(2);
+  CHECK(get8(MM2 + 0xD63D90) == 0 && get8(GAME + 0x1AE8) == 1, "new manager's minimap 0, the game copy 1 again");
+  put64(GAME + 0x2228, MM); frames(2);
+  puts("H3 the client disconnects: the game's values back");
+  close(c); frames(5);
+  CHECK(get8(MAIN + 0x72A01914) == 0 && get8(GAME + 0x1AE8) == 0 && get8(MM + 0xD63D90) == 1, "HUD global 0, game copy 0, minimap 1");
+  puts("H4 the game changes the minimap while hidden: its value is the one restored");
+  c = cl_connect(sock); frames(3); put8(MM + 0xD63D90, 1); frames(2);   /* the game re-enabled it: now 1 is its value */
+  CHECK(get8(MM + 0xD63D90) == 0, "hidden again");
+  close(c); frames(5);
+  CHECK(get8(MM + 0xD63D90) == 1, "restored to the game's last value (1)");
+
+  c = cl_connect(sock); while (cl_recv(c)) {}
+  puts("T1 + tap: paused on map");
+  pad(0x400, 100); g = pad(0, 100); frames(2);
+  CHECK(held && cl_until(c, "\"paused\":true") && strstr(msg, "\"page\":\"map\""), "held; paused event page map");
+  pad(0x400, 100); pad(0, 200); CHECK(!held, "resumed by +");
+  CHECK(cl_until(c, "\"paused\":false") && !strstr(msg, "\"page\""), "paused:false has no page");
+  puts("T2 - tap: paused on options");
+  g = 0; for (int k = 0; k < 150; k += 16) g |= pad(0x800, 16); pad(0, 100); frames(2);
+  CHECK(held && !(g & 0x800) && cl_until(c, "\"paused\":true") && strstr(msg, "\"page\":\"options\""), "held; the game never saw -; page options");
+  pad(0x800, 100); pad(0, 200); CHECK(!held, "resumed by -");
+  puts("T3 - held 1 s: to the game (Dread's options)");
+  g = 0; for (int k = 0; k < 1000; k += 16) g |= pad(0x800, 16); pad(0, 200);
+  CHECK(!held && (g & 0x800), "no hold; - reaches the game after the tap window");
+  puts("T4 - then + (the menu shortcut): both to the game, no hold");
+  pad(0x800, 100); g = pad(0xC00, 300); pad(0, 200); CHECK(!held && (g & 0xC00) == 0xC00, "no hold; the game gets - and +");
+  puts("T5 + then - : both to the game, no hold");
+  pad(0x400, 100); g = pad(0xC00, 300); pad(0, 200); CHECK(!held && (g & 0xC00) == 0xC00, "no hold; the game gets + and -");
+  puts("T6 the game's own menu open: - tap goes to the game");
+  put8(GAME + 0x231C, 1); g = 0; for (int k = 0; k < 150; k += 16) g |= pad(0x800, 16); pad(0, 200); put8(GAME + 0x231C, 0);
+  CHECK(!held && (g & 0x800), "no hold; - reaches the game at once");
+  while (cl_recv(c)) {}
+  puts("P1 pause request with page samus, then a bad page");
+  cl_send(c, "{\"type\":\"pause\",\"id\":11,\"page\":\"samus\"}");
+  CHECK(cl_until(c, "\"id\":11") && strstr(msg, "\"page\":\"samus\"") && strstr(msg, "\"paused\":true"), "answer: paused, page samus");
+  cl_send(c, "{\"type\":\"resume\",\"id\":12}"); CHECK(cl_until(c, "\"id\":12") && strstr(msg, "\"paused\":false"), "resumed");
+  cl_send(c, "{\"type\":\"pause\",\"id\":13,\"page\":\"amiibo\"}"); CHECK(cl_until(c, "\"id\":13") && strstr(msg, "bad_request"), "page amiibo: bad_request");
+
+  puts("M1 markers");
+  cl_send(c, "{\"type\":\"place_marker\",\"id\":21,\"area\":\"s020_magma\",\"x\":100,\"y\":200}");
+  CHECK(cl_until(c, "\"id\":21") && strstr(msg, "wrong_area") && strstr(msg, "s010_cave"), "another area: wrong_area naming the live one");
+  cl_send(c, "{\"type\":\"place_marker\",\"id\":22,\"area\":\"s010_cave\",\"x\":-3600.5,\"y\":-9603,\"color\":2}");
+  CHECK(cl_until(c, "\"id\":22") && strstr(msg, "\"ok\":true") && strstr(msg, "\"marker\":1") && strstr(msg, "\"count\":1") && strstr(msg, "\"limit\":6"), "placed: marker 1, count 1, limit 6");
+  for (int k = 0; k < 5; k++) { char m[160]; snprintf(m, sizeof m, "{\"type\":\"place_marker\",\"id\":%d,\"area\":\"s010_cave\",\"x\":%d,\"y\":0}", 30 + k, k * 100); cl_send(c, m); }
+  int five = 0; for (int k = 0; k < 5; k++) five += cl_until(c, "\"type\":\"place_marker\"") && strstr(msg, "\"ok\":true") != NULL;
+  CHECK(five == 5 && nids == 6, "five more placed, one per frame: six");
+  cl_send(c, "{\"type\":\"place_marker\",\"id\":40,\"area\":\"s010_cave\",\"x\":0,\"y\":0}");
+  CHECK(cl_until(c, "\"id\":40") && strstr(msg, "\"code\":\"limit\""), "a seventh: limit");
+  cl_send(c, "{\"type\":\"place_marker\",\"id\":41,\"area\":\"s010_cave\",\"x\":0,\"y\":0,\"color\":5}");
+  CHECK(cl_until(c, "\"id\":41") && strstr(msg, "bad_request"), "color 5: bad_request");
+  cl_send(c, "{\"type\":\"remove_marker\",\"id\":42,\"marker\":3}");
+  CHECK(cl_until(c, "\"id\":42") && strstr(msg, "\"ok\":true") && strstr(msg, "\"count\":5") && nids == 5, "removed marker 3: five left");
+  cl_send(c, "{\"type\":\"remove_marker\",\"id\":43,\"marker\":3}");
+  CHECK(cl_until(c, "\"id\":43") && strstr(msg, "not_found"), "marker 3 again: not_found");
+
+  puts("O1 options");
+  cl_send(c, "{\"type\":\"set_option\",\"id\":51,\"name\":\"gamma\",\"value\":2.47}");
+  CHECK(cl_until(c, "\"id\":51") && strstr(msg, "\"value\":2.5") && strstr(msg, "\"saved\":true") && !strcmp(last_key, "GammaValue"), "gamma 2.47: applied 2.5, saved as GammaValue");
+  CHECK(cl_until(c, "\"name\":\"options\"") && strstr(msg, "\"gamma\":2.50"), "options event: gamma 2.50");
+  cl_send(c, "{\"type\":\"set_option\",\"id\":52,\"name\":\"gamma\",\"value\":9}");
+  CHECK(cl_until(c, "\"id\":52") && strstr(msg, "\"value\":3.2"), "gamma 9: clamped to 3.2");
+  cl_send(c, "{\"type\":\"set_option\",\"id\":53,\"name\":\"rumble\",\"value\":false}");
+  CHECK(cl_until(c, "\"id\":53") && strstr(msg, "\"value\":false") && !strcmp(last_key, "RumbleTunable") && get8(INPUT + 0x2209) == 0, "rumble off: applied, saved as RumbleTunable");
+  CHECK(cl_until(c, "\"name\":\"options\"") && strstr(msg, "\"rumble\":false"), "options event: rumble false");
+  cl_send(c, "{\"type\":\"set_option\",\"id\":54,\"name\":\"rumble\",\"value\":1}");
+  CHECK(cl_until(c, "\"id\":54") && strstr(msg, "bad_request"), "rumble 1 (not a bool): bad_request");
+  CHECK(saves == 3, "the profile saved once per applied option (3)");
+  puts("O2 the game changes gamma itself: an options event");
+  { float g2 = 1.5f; memcpy(at(GAMMAG + 0x24, 4), &g2, 4); }
+  CHECK(cl_until(c, "\"gamma\":1.50"), "options event: gamma 1.50");
+  frames(3);
+  CHECK(get8(MAIN + 0x72A01914) == 1, "the HUD hidden (a client is connected) before exit");
+  printf("%s\n", fails ? "FAILED" : "all passed so far");
+  if (fails) _exit(1);
+  return 0; }
