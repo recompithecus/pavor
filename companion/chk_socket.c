@@ -48,6 +48,15 @@
 /* the runtime's hold (ABI 2): weak, so the module still loads, without the pause, on an ABI 1 runtime */
 extern void chk_hold(int on) __attribute__((weak));
 static int g_can_pause;             /* the runtime has chk_hold */
+/* Not part of the companion ABI: this runtime's own exports, used when they are there (weak, so any other runtime
+   still loads the module). logf_ writes the game log (runtime/rt.h LOG); ov_is_open says the in-game menu (F1, or
+   the controller shortcut) is open: nothing presents while the game is held, so a menu opened then would be
+   invisible, and the hold gives way to it. */
+extern void logf_(int lvl, const char *fmt, ...) __attribute__((weak));
+extern int ov_is_open(void) __attribute__((weak));
+static void glog(const char *f, ...) {
+  char t[256]; va_list a; va_start(a, f); vsnprintf(t, sizeof t, f, a); va_end(a);
+  if (logf_) logf_(1, "chk_socket: %s\n", t); else fprintf(stderr, "chk_socket: %s\n", t); }
 
 static const struct chk_runtime_info *g_ri;
 static char g_path[108];
@@ -458,17 +467,33 @@ void chk_input(struct chk_input *in) {
   uint64_t cur = in->buttons, now = in->time_ns, pressed = cur & ~prev, released = prev & ~cur;
   for (int k = 0; k < 16; k++) { if (pressed >> k & 1) down_ns[k] = now; else if (!(cur >> k & 1)) down_ns[k] = 0; }
   int want = __atomic_load_n(&g_want, __ATOMIC_ACQUIRE);
+  int menu = ov_is_open ? ov_is_open() != 0 : 0;
+  uint64_t others = cur & ~g_chord & 0xFFFF;   /* any other button (the sticks do not count) */
   if (!want) {
     if (was_want) { latch |= cur; owning = 0; }   /* resumed: what is held now stays hidden until let go */
-    if (g_chord && !owning && (pressed & g_chord) && (in->game_buttons & pressed & g_chord)) { owning = 1; fired = 0; own_t0 = now; }   /* (not when the game would not get it anyway: a skippable cutscene's hold -) */
-    if (owning) {
-      if (!fired && (cur & g_chord) == g_chord && now - own_t0 >= g_chord_ns) { fired = 1; need_release = 1; hold(1, "chord"); want = 1; }
-      else if (!(cur & g_chord)) { owning = 0; if (!fired) { tap_bits = g_chord; tap_until = now + 120000000ull; } } }
+    /* the chord arms only on a press of its buttons alone, with the menu closed, and when the game would get it
+       (not a skippable cutscene's hold -) */
+    if (g_chord && !owning && (pressed & g_chord) && (in->game_buttons & pressed & g_chord)) {
+      if (others || menu) glog("pause chord not armed: %s", menu ? "the menu is open" : "other buttons are held (to the game as usual)");
+      else { owning = 1; fired = 0; own_t0 = now; glog("pause chord armed (buttons 0x%llx)", (unsigned long long)g_chord); } }
+    if (owning && !fired) {
+      if (others || menu) {   /* another button (the menu's - and + among them): not a pause; the game gets - from now */
+        owning = 0;
+        glog("pause chord cancelled after %llu ms: %s (buttons 0x%llx go to the game)", (unsigned long long)((now - own_t0) / 1000000ull),
+             menu ? "the menu opened" : "another button was pressed", (unsigned long long)cur);
+      } else if ((cur & g_chord) == g_chord && now - own_t0 >= g_chord_ns) {
+        fired = 1; need_release = 1; hold(1, "chord"); want = 1;
+        glog("pause chord fired after %llu ms: holding the game", (unsigned long long)((now - own_t0) / 1000000ull));
+      } else if (!(cur & g_chord)) {
+        owning = 0; tap_bits = g_chord; tap_until = now + 120000000ull;
+        glog("pause chord released after %llu ms: a press to the game", (unsigned long long)((now - own_t0) / 1000000ull)); } }
+    else if (owning && !(cur & g_chord)) owning = 0;
   } else {
     if (!was_want && !owning) need_release = 0;   /* paused by a request: any new press counts */
     owning = 0;
-    if (need_release) { if (!(cur & (g_chord | g_resume))) need_release = 0; }
-    else if (pressed & g_resume) { hold(0, "button"); want = 0; latch |= cur; } }
+    if (menu) { hold(0, "menu"); want = 0; latch |= cur; glog("the menu opened while the game was held: resumed"); }
+    else if (need_release) { if (!(cur & (g_chord | g_resume))) need_release = 0; }
+    else if (pressed & g_resume) { hold(0, "button"); want = 0; latch |= cur; glog("resume button: resumed"); } }
   was_want = want;
   uint64_t gb = in->game_buttons;
   if (owning || fired) gb &= ~g_chord;
