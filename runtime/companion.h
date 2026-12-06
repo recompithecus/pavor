@@ -5,7 +5,9 @@
    optional companion module (a shared library in <data root>/companion/). The runtime calls chk_frame once per game
    frame; the module may read guest memory with chk_guest_read and learn what it runs in with chk_runtime_info.
    ABI 2 adds the hold: the module may ask the runtime to hold the game (chk_hold) and may see and filter the
-   controller (chk_input). No writes, no guest calls, no drawing of its own, no network port.
+   controller (chk_input). ABI 3 adds bounded writes (chk_guest_write), calls of game functions on the main thread
+   inside chk_frame (chk_guest_call, chk_guest_scratch) and the overlay's look (chk_overlay_set). No drawing of its
+   own, no network port.
 
    A build without a module behaves as if the hook were absent: chk_frame has an empty weak default, and the runtime
    loads nothing unless <data root>/companion/ exists.
@@ -23,7 +25,7 @@ extern "C" {
 
 /* The ABI version. Structs carry struct_size and only grow at the end; a field is never removed or reused. A module
    that needs a newer ABI refuses to load (chk_module_load). */
-#define CHK_ABI_VERSION 2
+#define CHK_ABI_VERSION 3
 
 struct chk_runtime_info;
 
@@ -109,6 +111,7 @@ enum {
   CHK_ERR_ARGS = -1,             /* buf is NULL, or n > CHK_READ_MAX */
   CHK_ERR_UNMAPPED = -2,         /* some byte of [addr, addr+n) is not readable guest memory; buf is unspecified */
   CHK_ERR_PLATFORM = -3,         /* the platform cannot read safely (draft 0: only Linux can) */
+  CHK_ERR_STATE = -4,            /* ABI 3: not allowed here (chk_guest_call outside chk_frame, or not the main thread) */
 };
 
 /* Copies n bytes of guest memory at guest address addr into buf. Never faults: the runtime checks the range against
@@ -122,6 +125,47 @@ int chk_guest_read(uint64_t addr, void *buf, size_t n);
    end, the guest clock stops, the audio fades out over 5 ms and the voices stop, the game gets neutral input.
    chk_frame keeps being called with paused = 1. On release the clock runs on from where it stopped. */
 void chk_hold(int on);
+
+/* ---------------------------------------------------------------- ABI 3: writes, game calls, the overlay's look */
+
+/* Copies n bytes from buf into guest memory at guest address addr. Never faults: every byte must be in guest memory
+   the runtime has mapped readable and writable, else nothing is written (CHK_ERR_UNMAPPED). Any thread, but only
+   writes made inside chk_frame (the main thread at frame end) are safe from tearing against the game's main loop.
+   Returns CHK_OK or a CHK_ERR_* value. */
+int chk_guest_write(uint64_t addr, const void *buf, size_t n);
+
+/* A call of a guest function on the game's main thread. */
+struct chk_call {
+  uint32_t struct_size;          /* sizeof(struct chk_call) of the module */
+  uint32_t reserved;
+  uint64_t fn;                   /* guest address of the function */
+  uint64_t x[8];                 /* x0..x7, the integer and pointer arguments (AAPCS64) */
+  uint64_t v[8];                 /* v0..v7 low 64 bits, the float arguments: a float is its 32 bits in the low half */
+  uint64_t ret_x0;               /* out: x0 after the return */
+  uint64_t ret_v0;               /* out: v0's low 64 bits after the return */
+};
+/* Runs the guest function c->fn to its return, on the game's main thread, inside chk_frame only (CHK_ERR_STATE
+   elsewhere). The thread's registers, its IPC message buffer and its stack above the call are as they were after
+   the return; the call's stack lies below chk_guest_scratch's area. The function runs like game code: it may take
+   locks, wait, or never return, and what it changes is the game's state. A module calls only functions it knows. */
+int chk_guest_call(struct chk_call *c);
+
+/* n bytes of guest memory on the main thread's stack (16-byte aligned), for a chk_guest_call's in and out data.
+   Inside chk_frame only; valid until chk_frame returns. 0 when outside chk_frame or the 16 KiB area is used up. */
+uint64_t chk_guest_scratch(size_t n);
+
+/* The PAUSE overlay's look (ABI 2 draws it with fixed values). Any thread; the runtime copies what it needs. */
+struct chk_overlay {
+  uint32_t struct_size;          /* sizeof(struct chk_overlay) of the module */
+  uint32_t dim;                  /* black over the held frame, alpha 0..255 (ABI 2: 89, about 35 %) */
+  uint32_t text;                 /* 1: draw the runtime's PAUSE text when there is no image */
+  uint32_t w, h;                 /* the image's size in pixels; 0 = no image */
+  const uint8_t *rgba;           /* w*h*4 bytes, straight (not premultiplied) alpha, top row first */
+  float height;                  /* the image's height as a fraction of the window's height; 0 = h * window/1080 */
+};
+/* Sets the overlay's look for every later hold. The first image set stays for the process (a later image is
+   ignored); dim and text change at any time. Returns CHK_OK, or CHK_ERR_ARGS for a bad size. */
+int chk_overlay_set(const struct chk_overlay *o);
 
 #ifdef __cplusplus
 }
