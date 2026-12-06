@@ -13,7 +13,8 @@
    - Same user or root only: every connection's SO_PEERCRED uid must be ours or 0, or it is closed at once (root can
      read all of the game's memory through /proc already).
    - The pause (draft 1, caps "pause"; ABI 2 runtimes only): requests pause and resume, a controller chord (default:
-     hold - for 0.5 s; CHK_PAUSE_BUTTONS, CHK_PAUSE_HOLD_MS) the game never sees, and while held B or - (after the
+     a tap of + alone; CHK_PAUSE_MODE=tap|hold, CHK_PAUSE_BUTTONS, CHK_PAUSE_TAP_MS, CHK_PAUSE_HOLD_MS) the game never
+     sees, and while held +, B or - (after the
      press that paused it is released; CHK_RESUME_BUTTONS) resumes. Events to every client: paused on each change,
      pad on each controller change while held.
    - Framing: a 4-byte little-endian length, then that many bytes of UTF-8 JSON. Bytes travel as base64.
@@ -336,13 +337,21 @@ static uint64_t env_u64(const char *name, uint64_t def, uint64_t max) {
   const char *e = getenv(name); if (!e || !*e) return def;
   char *end; unsigned long long v = strtoull(e, &end, 0); if (*end || v > max) { fprintf(stderr, "chk_socket: %s=%s ignored\n", name, e); return def; }
   return v; }
-static uint64_t g_chord = 1u << 11, g_resume = (1u << 1) | (1u << 11);   /* npad bits: - ; B or - */
-static uint64_t g_chord_ns = 500000000ull;
+/* The trigger. tap (default): a tap of + alone (press and release within g_tap_ns, nothing else pressed) pauses; held
+   longer, + goes to the game from then until release (Dread's own pause screen). hold: the chord's buttons held alone
+   for g_chord_ns pause (draft 1's hold -); let go sooner, they go to the game as one 120 ms press. */
+static int g_tap_mode = 1;
+static uint64_t g_chord, g_resume = (1u << 1) | (1u << 10) | (1u << 11);   /* npad bits: resume with B, + or - */
+static uint64_t g_chord_ns = 500000000ull, g_tap_ns = 350000000ull;
 int chk_module_load(const struct chk_runtime_info *info) {
   if (!info || info->abi_version < 1 || info->struct_size < sizeof(struct chk_runtime_info)) return 2;
   g_ri = info;
   g_can_pause = info->abi_version >= 2 && chk_hold != NULL;
-  g_chord = env_u64("CHK_PAUSE_BUTTONS", g_chord, 0xFFFF);      /* 0: no chord (requests only) */
+  { const char *m = getenv("CHK_PAUSE_MODE");
+    if (m && *m && strcmp(m, "tap") && strcmp(m, "hold")) fprintf(stderr, "chk_socket: CHK_PAUSE_MODE=%s ignored (tap or hold)\n", m);
+    else if (m && !strcmp(m, "hold")) g_tap_mode = 0; }
+  g_chord = env_u64("CHK_PAUSE_BUTTONS", g_tap_mode ? 1u << 10 : 1u << 11, 0xFFFF);   /* + to tap, - to hold; 0: none (requests only) */
+  g_tap_ns = env_u64("CHK_PAUSE_TAP_MS", 350, 5000) * 1000000ull;
   g_chord_ns = env_u64("CHK_PAUSE_HOLD_MS", 500, 10000) * 1000000ull;
   g_resume = env_u64("CHK_RESUME_BUTTONS", g_resume, 0xFFFF);   /* 0: no button resumes */
   for (int i = 0; i < MAX_CLIENTS; i++) g_cl[i].fd = -1;
@@ -447,10 +456,12 @@ void chk_frame(const struct chk_frame_info *f) {
     else { Req **t = &g_hold; while (*t) t = &(*t)->next; *t = done; } }
   if (wake) (void)!write(g_wake[1], "w", 1); }
 
-/* The runtime's input thread, at every controller poll (ABI 2). The chord: its buttons are kept from the game from the
-   first press; held for g_chord_ns they pause, let go sooner they reach the game as one 120 ms press. While held, a new
-   press of a resume button (after the buttons that paused are let go) resumes, and pad events go out. What is still
-   held when the game goes on stays hidden from it until let go. */
+/* The runtime's input thread, at every controller poll (ABI 2). The trigger's buttons are kept from the game from their
+   first press, when pressed alone with the menu closed; another button cancels and they go to the game from then.
+   Tap mode: let go within g_tap_ns, they pause; held longer, they go to the game from then until release. Hold mode:
+   held for g_chord_ns they pause; let go sooner, they reach the game as one 120 ms press. While held, a new press of a
+   resume button (in hold mode after the buttons that paused are let go) resumes, the menu opening resumes, and pad
+   events go out. What is still held when the game goes on stays hidden from it until let go. */
 static void pad_event(const struct chk_input *in, uint64_t pressed, uint64_t released, const uint64_t *down_ns) {
   Buf b = {0};
   b_fmt(&b, "{\"type\":\"event\",\"name\":\"pad\",\"time_ns\":%llu,\"buttons\":%llu,\"pressed\":%llu,\"released\":%llu,\"lx\":%d,\"ly\":%d,\"rx\":%d,\"ry\":%d,\"held_ms\":[",
@@ -462,7 +473,7 @@ static void pad_event(const struct chk_input *in, uint64_t pressed, uint64_t rel
   (void)!write(g_wake[1], "w", 1); }
 void chk_input(struct chk_input *in) {
   if (!g_can_pause) return;
-  static uint64_t prev, down_ns[16], own_t0, tap_until, tap_bits, latch; static int owning, fired, need_release, was_want, was_held;
+  static uint64_t prev, down_ns[16], own_t0, tap_until, tap_bits, latch; static int owning, fired, handed, need_release, was_want, was_held;
   static int32_t plx, ply, prx, pry;
   uint64_t cur = in->buttons, now = in->time_ns, pressed = cur & ~prev, released = prev & ~cur;
   for (int k = 0; k < 16; k++) { if (pressed >> k & 1) down_ns[k] = now; else if (!(cur >> k & 1)) down_ns[k] = 0; }
@@ -474,19 +485,28 @@ void chk_input(struct chk_input *in) {
     /* the chord arms only on a press of its buttons alone, with the menu closed, and when the game would get it
        (not a skippable cutscene's hold -) */
     if (g_chord && !owning && (pressed & g_chord) && (in->game_buttons & pressed & g_chord)) {
-      if (others || menu) glog("pause chord not armed: %s", menu ? "the menu is open" : "other buttons are held (to the game as usual)");
-      else { owning = 1; fired = 0; own_t0 = now; glog("pause chord armed (buttons 0x%llx)", (unsigned long long)g_chord); } }
-    if (owning && !fired) {
-      if (others || menu) {   /* another button (the menu's - and + among them): not a pause; the game gets - from now */
+      if (others || menu) glog("pause %s not armed: %s", g_tap_mode ? "tap" : "chord", menu ? "the menu is open" : "other buttons are held (to the game as usual)");
+      else { owning = 1; fired = 0; handed = 0; own_t0 = now; glog("pause %s armed (buttons 0x%llx)", g_tap_mode ? "tap" : "chord", (unsigned long long)g_chord); } }
+    if (owning && !fired && !handed) {
+      uint64_t ms = (now - own_t0) / 1000000ull;
+      if (others || menu) {   /* another button (the menu's - and + among them): not a pause; the game gets it from now */
         owning = 0;
-        glog("pause chord cancelled after %llu ms: %s (buttons 0x%llx go to the game)", (unsigned long long)((now - own_t0) / 1000000ull),
+        glog("pause %s cancelled after %llu ms: %s (buttons 0x%llx go to the game)", g_tap_mode ? "tap" : "chord", (unsigned long long)ms,
              menu ? "the menu opened" : "another button was pressed", (unsigned long long)cur);
-      } else if ((cur & g_chord) == g_chord && now - own_t0 >= g_chord_ns) {
+      } else if (g_tap_mode && !(cur & g_chord)) {
+        owning = 0;
+        if (now - own_t0 <= g_tap_ns) { need_release = 0; hold(1, "tap"); want = 1; glog("pause tap (%llu ms): holding the game", (unsigned long long)ms); }
+        else { tap_bits = g_chord; tap_until = now + 120000000ull;   /* let go between the window's end and this poll */
+          glog("pause tap: released after %llu ms, past the window: a press to the game", (unsigned long long)ms); }
+      } else if (g_tap_mode && now - own_t0 > g_tap_ns) {
+        handed = 1; glog("pause tap: held past %llu ms, a press to the game until release", (unsigned long long)(g_tap_ns / 1000000ull));
+      } else if (!g_tap_mode && (cur & g_chord) == g_chord && now - own_t0 >= g_chord_ns) {
         fired = 1; need_release = 1; hold(1, "chord"); want = 1;
-        glog("pause chord fired after %llu ms: holding the game", (unsigned long long)((now - own_t0) / 1000000ull));
-      } else if (!(cur & g_chord)) {
+        glog("pause chord fired after %llu ms: holding the game", (unsigned long long)ms);
+      } else if (!g_tap_mode && !(cur & g_chord)) {
         owning = 0; tap_bits = g_chord; tap_until = now + 120000000ull;
-        glog("pause chord released after %llu ms: a press to the game", (unsigned long long)((now - own_t0) / 1000000ull)); } }
+        glog("pause chord released after %llu ms: a press to the game", (unsigned long long)ms); } }
+    if (handed && !(cur & g_chord)) { handed = 0; owning = 0; }
     else if (owning && !(cur & g_chord)) owning = 0;
   } else {
     if (!was_want && !owning) need_release = 0;   /* paused by a request: any new press counts */
@@ -496,7 +516,7 @@ void chk_input(struct chk_input *in) {
     else if (pressed & g_resume) { hold(0, "button"); want = 0; latch |= cur; glog("resume button: resumed"); } }
   was_want = want;
   uint64_t gb = in->game_buttons;
-  if (owning || fired) gb &= ~g_chord;
+  if ((owning && !handed) || fired) gb &= ~g_chord;   /* handed: + held past the tap window goes to the game */
   if (fired && !(cur & g_chord)) fired = 0;
   if (tap_until && now < tap_until) gb |= tap_bits; else tap_until = 0;
   latch &= cur; gb &= ~latch;
