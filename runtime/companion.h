@@ -4,7 +4,8 @@
    Companion hook, layer 0 (draft 0: every name may change). A small, game-agnostic C ABI between the runtime and one
    optional companion module (a shared library in <data root>/companion/). The runtime calls chk_frame once per game
    frame; the module may read guest memory with chk_guest_read and learn what it runs in with chk_runtime_info.
-   Nothing else: no writes, no guest calls, no input, no drawing, no network port.
+   ABI 2 adds the hold: the module may ask the runtime to hold the game (chk_hold) and may see and filter the
+   controller (chk_input). No writes, no guest calls, no drawing of its own, no network port.
 
    A build without a module behaves as if the hook were absent: chk_frame has an empty weak default, and the runtime
    loads nothing unless <data root>/companion/ exists.
@@ -22,7 +23,7 @@ extern "C" {
 
 /* The ABI version. Structs carry struct_size and only grow at the end; a field is never removed or reused. A module
    that needs a newer ABI refuses to load (chk_module_load). */
-#define CHK_ABI_VERSION 1
+#define CHK_ABI_VERSION 2
 
 struct chk_runtime_info;
 
@@ -30,8 +31,9 @@ struct chk_runtime_info;
 
 struct chk_frame_info {
   uint32_t struct_size;          /* sizeof(struct chk_frame_info) of the runtime */
-  uint32_t paused;               /* 1 while the runtime holds the game. This runtime never does: always 0. (The game's
-                                    own pause menu is game state, not a runtime fact.) */
+  uint32_t paused;               /* 1 while the runtime holds the game (chk_hold): the call comes from the hold loop,
+                                    about every 16.7 ms, frame does not move and presents_since_last is 0. 0 otherwise.
+                                    (The game's own pause menu is game state, not a runtime fact.) */
   uint64_t frame;                /* the runtime's count of presented images, this one included. Counts every present,
                                     so it jumps where other threads presented (see presents_since_last) */
   uint64_t time_ns;              /* monotonic clock (CLOCK_MONOTONIC on Linux) when chk_frame was called */
@@ -53,6 +55,25 @@ void chk_frame(const struct chk_frame_info *info);
    Return 0 to stay loaded; anything else unloads the module (for example, info->abi_version is too old, or the game
    is not one the module knows). */
 int chk_module_load(const struct chk_runtime_info *info);
+
+/* ABI 2. The controller, as the player holds it, and what the game gets. */
+struct chk_input {
+  uint32_t struct_size;          /* sizeof(struct chk_input) of the runtime */
+  uint32_t held;                 /* 1 while the runtime holds the game, or a hold is asked for (the game gets neutral
+                                    input only once it is held) */
+  uint64_t time_ns;              /* monotonic clock of this poll */
+  uint64_t buttons;              /* the physical controller, Switch npad bits: 0 A, 1 B, 2 X, 3 Y, 4 L stick, 5 R stick,
+                                    6 L, 7 R, 8 ZL, 9 ZR, 10 +, 11 -, 12 left, 13 up, 14 right, 15 down. Before the
+                                    player's button remap; no keyboard; never Home */
+  int32_t lx, ly, rx, ry;        /* the sticks, -32768..32767, y up */
+  uint64_t game_buttons;         /* in/out: what the game gets this poll (after remap and the runtime's own filters).
+                                    The module may clear or set bits */
+  int32_t game_lx, game_ly, game_rx, game_ry;   /* in/out: the game's sticks */
+};
+/* Optional (ABI 2). Called on the runtime's input thread at every controller poll (60 Hz, up to ~250 Hz above a
+   60 FPS cap), from load to exit. Fast and non-blocking. While held, the runtime gives the game neutral input
+   whatever the module sets. */
+void chk_input(struct chk_input *in);
 
 /* ---------------------------------------------------------------- the runtime offers these */
 
@@ -94,6 +115,13 @@ enum {
    its mapped guest memory and copies with a call that reports a bad address instead of crashing. Any thread; only
    reads made inside chk_frame are frame-consistent. Returns CHK_OK or a CHK_ERR_* value. */
 int chk_guest_read(uint64_t addr, void *buf, size_t n);
+
+/* ABI 2. Asks the runtime to hold the game (on = 1) or let it go on (on = 0). Any thread; returns at once.
+   The hold starts at the end of the main thread's next frame (that frame is presented with the runtime's PAUSE
+   overlay, so the picture that stays on screen is the held one) and from then on: the main thread waits at frame
+   end, the guest clock stops, the audio fades out over 5 ms and the voices stop, the game gets neutral input.
+   chk_frame keeps being called with paused = 1. On release the clock runs on from where it stopped. */
+void chk_hold(int on);
 
 #ifdef __cplusplus
 }

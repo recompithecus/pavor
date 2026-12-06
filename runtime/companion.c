@@ -10,6 +10,11 @@
    only writer of the probed game data; another thread presents the loading screens while the main thread loads, so
    presents by other threads get no call.
 
+   The hold (ABI 2, chk_hold): companion_frame holds the main thread at frame end while a module asks for it. The
+   guest clock stops (main.c guest_clock_hold), the audio fades to silence and its voices stop (audio.c), the game
+   gets neutral input (companion_input, from backend_x11.c video_poll), and the last frame stays on screen with the
+   PAUSE overlay (dread_ui/ov.cpp). Without a module none of it runs: every entry point returns on a NULL test.
+
    Draft 0 loads modules on Linux only: the module resolves chk_runtime_info and chk_guest_read from the runtime,
    which Linux builds link with -rdynamic, and chk_guest_read copies with process_vm_readv. */
 #define _GNU_SOURCE 1
@@ -39,7 +44,13 @@ int chk_module_load(const struct chk_runtime_info* info) __attribute__((weak, al
 
 typedef void (*ChkFrameFn)(const struct chk_frame_info*);
 typedef int (*ChkLoadFn)(const struct chk_runtime_info*);
+typedef void (*ChkInputFn)(struct chk_input*);
 static ChkFrameFn g_chk_frame;   /* NULL: no module, companion_frame returns at once */
+static ChkInputFn g_chk_input;   /* optional (ABI 2) */
+static volatile int g_hold_req;  /* chk_hold: the module wants the game held */
+static volatile int g_held;      /* the main thread is in the hold loop */
+static volatile int g_overlay;   /* the PAUSE overlay draws at each present (ov.cpp) */
+static volatile u32 g_input_polls;   /* companion_input calls: the release waits for the player's input to be back */
 static struct chk_runtime_info g_chk_info;
 static struct chk_module_base g_chk_mods[16];
 static u64 g_chk_last_frame=(u64)-1;
@@ -103,14 +114,52 @@ void companion_init(void){
   void* h=dlopen(path,RTLD_NOW|RTLD_LOCAL);
   if(!h){ LOG("companion: cannot load %s: %s\n",path,dlerror()); return; }
   ChkFrameFn f=(ChkFrameFn)dlsym(h,"chk_frame"); ChkLoadFn ld=(ChkLoadFn)dlsym(h,"chk_module_load");
+  ChkInputFn in=(ChkInputFn)dlsym(h,"chk_input");
   if(!f){ LOG("companion: %s has no chk_frame: not loaded\n",path); dlclose(h); return; }
   if(ld){ int rc=ld(&g_chk_info); if(rc){ LOG("companion: %s refused to load (chk_module_load returned %d)\n",path,rc); dlclose(h); return; } }
-  g_chk_frame=f;
-  LOG("companion: loaded %s (ABI %d)\n",path,CHK_ABI_VERSION);
+  g_chk_input=in; g_chk_frame=f;
+  LOG("companion: loaded %s (ABI %d)%s\n",path,CHK_ABI_VERSION,in? ", with input" : "");
 #else
   LOG("companion: %s/ exists, but this build loads companion modules on Linux only\n",dir);
 #endif
 }
+
+void chk_hold(int on){ __atomic_store_n(&g_hold_req,!!on,__ATOMIC_RELEASE); }
+int companion_held(void){ return g_held; }            /* main.c, audio.c */
+int companion_overlay_on(void){ return g_overlay; }   /* dread_ui/ov.cpp, the GPU thread at each present */
+
+/* backend_x11.c video_poll, the input thread, every controller poll: phys and the sticks as the player holds them;
+   b and g* what the game gets. No module: returns at once */
+void companion_input(u64 phys, i32 lx, i32 ly, i32 rx, i32 ry, u64* b, i32* glx, i32* gly, i32* grx, i32* gry){
+  if(!g_chk_frame) return;
+  if(g_chk_input){ struct chk_input in; in.struct_size=sizeof in; in.held=(uint32_t)(g_hold_req || g_held); in.time_ns=plat_ns();
+    in.buttons=phys&0xFFFFull; in.lx=lx; in.ly=ly; in.rx=rx; in.ry=ry;
+    in.game_buttons=*b; in.game_lx=*glx; in.game_ly=*gly; in.game_rx=*grx; in.game_ry=*gry;
+    g_chk_input(&in);
+    *b=in.game_buttons; *glx=in.game_lx; *gly=in.game_ly; *grx=in.game_rx; *gry=in.game_ry; }
+  if(g_held){ *b=0; *glx=*gly=*grx=*gry=0; }
+  __atomic_add_fetch(&g_input_polls,1,__ATOMIC_RELEASE); }   /* the frame before the hold (the overlay frame) still gets the player's input */
+
+/* The hold, on the main thread at frame end. The frame after the request is presented with the overlay, then the
+   thread waits here: chk_frame keeps running (paused = 1) about every 16.7 ms, so reads still get answers. */
+static void companion_hold(struct chk_frame_info* i){
+  extern void guest_clock_hold(int); extern volatile int g_quit;
+  u64 t0=plat_ns(); guest_clock_hold(1); __atomic_store_n(&g_held,1,__ATOMIC_RELEASE);
+  LOG("companion: game held at frame %llu\n",(unsigned long long)i->frame);
+  u64 next=t0;
+  while(__atomic_load_n(&g_hold_req,__ATOMIC_ACQUIRE) && !g_quit){
+    next+=16666667ull; u64 now=plat_ns();
+    while(now<next && __atomic_load_n(&g_hold_req,__ATOMIC_ACQUIRE) && !g_quit){ u64 d=next-now; plat_sleep_ns((i64)(d>2000000ull? 2000000ull : d)); now=plat_ns(); }
+    if(now-next>100000000ull) next=now;
+    if(!__atomic_load_n(&g_hold_req,__ATOMIC_ACQUIRE)) break;
+    i->paused=1; i->time_ns=plat_ns(); i->presents_since_last=0; g_chk_frame(i); }
+  /* the release: the game's controller state is the player's again (two polls: video_poll, then hid_update writes it)
+     before the main thread runs on, or the first frame would read the neutral state of the hold and Samus would stop */
+  __atomic_store_n(&g_held,0,__ATOMIC_RELEASE);
+  { u32 p0=__atomic_load_n(&g_input_polls,__ATOMIC_ACQUIRE); u64 w0=plat_ns();
+    while(__atomic_load_n(&g_input_polls,__ATOMIC_ACQUIRE)-p0<2 && plat_ns()-w0<50000000ull) plat_sleep_ns(1000000); }
+  g_overlay=0; guest_clock_hold(0);
+  LOG("companion: game released at frame %llu after %.3f s (guest clock on at %llu ns)\n",(unsigned long long)i->frame,(plat_ns()-t0)/1e9,(unsigned long long)plat_ns()); }
 
 /* main.c, vi_show_buffer, after the pacing wait: once per present, on the presenting thread */
 void companion_frame(void){
@@ -122,9 +171,12 @@ void companion_frame(void){
   g_chk_last_frame=fr;
   /* SWR_COMPANION_STATS=1: the time of each chk_frame call, logged as median and max per 1,000 calls */
   static int stats=-1; if(stats<0) stats= getenv("SWR_COMPANION_STATS")!=NULL;
-  if(!stats){ g_chk_frame(&i); return; }
-  static u32 ns[1000]; static int n;
-  u64 t0=plat_ns(); g_chk_frame(&i); u64 d=plat_ns()-t0; ns[n++]= d>0xFFFFFFFFull? 0xFFFFFFFFu : (u32)d;
-  if(n==1000){ n=0; u32 v[1000]; memcpy(v,ns,sizeof v);
-    for(int a=1;a<1000;a++){ u32 x=v[a]; int b=a; while(b && v[b-1]>x){ v[b]=v[b-1]; b--; } v[b]=x; }
-    LOG("companion: chk_frame over 1000 frames (to frame %llu): median %.1f us, max %.1f us\n",(unsigned long long)fr,(v[499]+v[500])/2e3,v[999]/1e3); } }
+  if(!stats) g_chk_frame(&i);
+  else { static u32 ns[1000]; static int n;
+    u64 t0=plat_ns(); g_chk_frame(&i); u64 d=plat_ns()-t0; ns[n++]= d>0xFFFFFFFFull? 0xFFFFFFFFu : (u32)d;
+    if(n==1000){ n=0; u32 v[1000]; memcpy(v,ns,sizeof v);
+      for(int a=1;a<1000;a++){ u32 x=v[a]; int b=a; while(b && v[b-1]>x){ v[b]=v[b-1]; b--; } v[b]=x; }
+      LOG("companion: chk_frame over 1000 frames (to frame %llu): median %.1f us, max %.1f us\n",(unsigned long long)fr,(v[499]+v[500])/2e3,v[999]/1e3); } }
+  /* the hold: the request's next frame is presented with the overlay; the frame after that one holds */
+  if(__atomic_load_n(&g_hold_req,__ATOMIC_ACQUIRE)){ if(!g_overlay){ g_overlay=1; return; } companion_hold(&i); }
+  else g_overlay=0; }

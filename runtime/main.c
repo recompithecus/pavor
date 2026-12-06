@@ -182,9 +182,34 @@ static void ff_poll(void){ static double cur=1.0; static int on, seen, pad_prev;
   if(want!=cur){ cur=want; ff_set(want); LOG("fast forward: game clock x%.1f\n",want);
     { extern void backend_ff_status(int,int); backend_ff_status(want>1.0,(int)want); } } }
 
-u64 guest_ns(void){
-  u64 r=plat_ns()-g_t0, v;
+/* Companion hold (companion.c, only when a companion module asks for it): the guest clock stops while the runtime
+   holds the game, and runs on from the same value afterwards, in both domains (ns here, ticks in rt_ticks). A seqlock,
+   so readers never lock and never step back: a reader whose clock read overlaps a change reads again. Unused (one
+   predictable branch on g_hold_used) until the first hold. */
+static volatile int g_hold_used; static volatile u32 g_hold_seq; static int g_hold_on;
+static u64 g_hold_ns_at, g_hold_ns_sub, g_hold_tk_at, g_hold_tk_sub;
+static u64 hold_apply(u64 v, int ticks){
+  for(;;){ u32 s=__atomic_load_n(&g_hold_seq,__ATOMIC_ACQUIRE); if(s&1) continue;
+    u64 o= g_hold_on? (ticks? g_hold_tk_at : g_hold_ns_at) : v-(ticks? g_hold_tk_sub : g_hold_ns_sub);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if(__atomic_load_n(&g_hold_seq,__ATOMIC_RELAXED)==s) return o; } }
+static u64 guest_ns_base(u64 r);
+static u64 ticks_base(void);
+void guest_clock_hold(int on){   /* companion.c, the game's main thread */
+  if(!!on==g_hold_on) return;
+  __atomic_add_fetch(&g_hold_seq,1,__ATOMIC_ACQ_REL);   /* odd: readers wait */
+  u64 n=guest_ns_base(plat_ns()-g_t0), t=ticks_base();
+  if(on){ g_hold_ns_at=n-g_hold_ns_sub; g_hold_tk_at=t-g_hold_tk_sub; }
+  else { g_hold_ns_sub=n-g_hold_ns_at; g_hold_tk_sub=t-g_hold_tk_at; }
+  g_hold_on=!!on; g_hold_used=1;
+  __atomic_add_fetch(&g_hold_seq,1,__ATOMIC_ACQ_REL); }
+
+static u64 guest_ns_base(u64 r){ u64 v;
   if(!g_vt_mi){ v=r; if(g_ff_used){ pm_lock(&g_ff_m); v=r+ff_off(r); pm_unlock(&g_ff_m); } } else { pm_lock(&g_vt_m); v=guest_ns_raw(r); pm_unlock(&g_vt_m); }
+  return v; }
+u64 guest_ns(void){
+  u64 r=plat_ns()-g_t0, v=guest_ns_base(r);
+  if(UNLIKELY(g_hold_used)) v=hold_apply(v,0);
   u64 m=__atomic_load_n(&g_vt_max,__ATOMIC_RELAXED);
   while(v>m){ if(__atomic_compare_exchange_n(&g_vt_max,&m,v,0,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) return v; }
   return m; }
@@ -221,8 +246,9 @@ u64 g_t0_ticks;   /* tick-domain counterpart of g_t0, taken right after it */
    multiply-shift, instead of guest_ns() (double divide + a CAS on a global every thread contends on,
    which the game's busy-wait frame limiter hammers) and a second double multiply. Same epoch, same
    19.2 MHz rate, same truncation. The F7 smooth-recording clock (g_vt_mi) keeps the old path. */
+static u64 ticks_base(void){ return plat_ticks_raw()-g_t0_ticks; }
 static u64 rt_ticks(void){
-  u64 value= LIKELY(!g_vt_mi && !g_ff_used)? plat_ticks_raw()-g_t0_ticks : (u64)((double)guest_ns()*0.0192);
+  u64 value= LIKELY(!g_vt_mi && !g_ff_used)? (LIKELY(!g_hold_used)? plat_ticks_raw()-g_t0_ticks : hold_apply(ticks_base(),1)) : (u64)((double)guest_ns()*0.0192);
   /* Observation only: layout resolved from F_8085CB8 in this game's C.
      No clock changes or sleeps; validate mapped storage before reading. */
   {static int checked;static FILE*f;static int frame=-1;static u64 polls;
@@ -1135,7 +1161,7 @@ int swr_main(int argc, char** argv){
     { extern int g_opt_diag; if(g_opt_diag && (tick==60*20 || tick==60*40)){ extern void gpu_gl_dump_rts(void); gpu_gl_dump_rts(); } }
     { static int at=-2; if(at==-2){ const char* e=getenv("SWR_DUMP_RTS_AT_FRAME"); at= e? atoi(e) : -1; }   /* test only: dump render targets once at this guest frame */
       if(at>0 && g_frames>=at){ at=-1; extern void gpu_gl_dump_rts(void); gpu_gl_dump_rts(); } }
-    { static int last_frames=-1, still=0, dumps=0; if(g_frames!=last_frames){ last_frames=g_frames; still=0; }
+    { static int last_frames=-1, still=0, dumps=0; extern int companion_held(void); if(g_frames!=last_frames || companion_held()){ last_frames=g_frames; still=0; }
       else if(++still==60*15 && dumps<4){ dumps++; still=0; extern void kernel_dump_threads(void);
         LOG("warning: %d s without a new image (frames=%d, GPU submits=%llu)\n",15,g_frames,(unsigned long long)g_gpu_submits); kernel_dump_threads(); } }
     next+=16666667ull; u64 now=plat_ns();
