@@ -9,7 +9,12 @@
 
    - Socket: $XDG_RUNTIME_DIR/<runtime name>/<title id>.sock, folder 0700, socket 0600. No TCP, no /tmp fallback:
      without XDG_RUNTIME_DIR the module refuses to load.
-   - Same user only: every connection's SO_PEERCRED uid must be ours, or it is closed at once.
+   - Same user or root only: every connection's SO_PEERCRED uid must be ours or 0, or it is closed at once (root can
+     read all of the game's memory through /proc already).
+   - The pause (draft 1, caps "pause"; ABI 2 runtimes only): requests pause and resume, a controller chord (default:
+     hold - for 0.5 s; CHK_PAUSE_BUTTONS, CHK_PAUSE_HOLD_MS) the game never sees, and while held B or - (after the
+     press that paused it is released; CHK_RESUME_BUTTONS) resumes. Events to every client: paused on each change,
+     pad on each controller change while held.
    - Framing: a 4-byte little-endian length, then that many bytes of UTF-8 JSON. Bytes travel as base64.
    - The server thread does all socket I/O and JSON. chk_frame (the game's main thread) only copies the bytes each
      pending read asks for, and never waits for a lock: when the server thread holds it, the reads run next frame. */
@@ -36,14 +41,23 @@
 #define MAX_READ_BYTES (1u << 20)   /* sum of the lengths in one read */
 #define MAX_PENDING 8               /* reads per client waiting for a frame */
 #define MAX_OUT_QUEUED (16u << 20)  /* unsent reply bytes per client before it is dropped as too slow */
+#define STICK_STEP 256              /* a pad event for a stick change of at least this much */
+
+/* the runtime's hold (ABI 2): weak, so the module still loads, without the pause, on an ABI 1 runtime */
+extern void chk_hold(int on) __attribute__((weak));
+static int g_can_pause;             /* the runtime has chk_hold */
 
 static const struct chk_runtime_info *g_ri;
 static char g_path[108];
 static int g_listen = -1, g_wake[2] = {-1, -1};
 
 /* ---------------------------------------------------------------- reads waiting for a frame, and done ones */
+enum { K_READ, K_PAUSE, K_RESUME, K_EVENT };
 typedef struct Req {
   struct Req *next;
+  int kind;                         /* K_*: a read, a pause or resume request, or an event for every client */
+  unsigned hold_gen;                /* K_PAUSE/K_RESUME: g_hold_gen when it was asked */
+  char *text;                       /* K_EVENT: the message, made where the event happened */
   int client;                       /* slot; gen tells a reused slot apart */
   unsigned gen;
   uint64_t id;
@@ -53,12 +67,23 @@ typedef struct Req {
   int rc[MAX_RANGES];
   uint8_t *data;                    /* the ranges' bytes, back to back */
   uint64_t frame, time_ns, psl, cost_ns, queued_ns;
+  int paused_now;                   /* K_PAUSE/K_RESUME: the hold state when answered */
 } Req;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static Req *g_pending;              /* reads waiting for a frame, in arrival order */
 static Req *g_done, **g_done_tail = &g_done;   /* reads done, in order, for the server thread to answer */
 static Req *g_hold;                 /* game thread only: done reads the lock was too busy to hand over */
 static uint32_t g_stat[1000]; static uint64_t g_stat_frame; static int g_stat_ready;   /* CHK_SOCKET_STATS */
+
+/* the hold, as this module asks for it (any thread) and as the game thread sees it */
+static int g_want;                  /* atomic: 1 = this module asked the runtime to hold */
+static unsigned g_hold_gen;         /* atomic: +1 at every ask */
+static const char *g_cause = "request";   /* why the last ask: "request", "chord", "button" */
+static int g_paused_seen;           /* game thread: the paused state of the last chk_frame */
+static void hold(int on, const char *cause) {
+  if (!g_can_pause) return;
+  __atomic_store_n(&g_cause, cause, __ATOMIC_RELEASE); __atomic_store_n(&g_want, on, __ATOMIC_RELEASE); __atomic_add_fetch(&g_hold_gen, 1, __ATOMIC_ACQ_REL);
+  chk_hold(on); }
 
 /* ---------------------------------------------------------------- clients (server thread only) */
 typedef struct {
@@ -140,13 +165,20 @@ static void send_hello(int i) {
     if (k) B_LIT(&b, ",");
     B_LIT(&b, "{\"name\":"); b_str(&b, m->name);
     b_fmt(&b, ",\"base\":%llu,\"size\":%llu,\"build_id\":", (unsigned long long)m->base, (unsigned long long)m->size); b_hex(&b, m->build_id, 32); B_LIT(&b, "}"); }
-  b_fmt(&b, "],\"guest_size\":%llu,\"caps\":[\"read\"],\"limits\":{\"max_message\":%u,\"max_ranges\":%u,\"max_read_bytes\":%u,\"max_pending\":%u,\"max_clients\":%u}}",
-        (unsigned long long)r->guest_size, MAX_IN, MAX_RANGES, MAX_READ_BYTES, MAX_PENDING, MAX_CLIENTS);
+  b_fmt(&b, "],\"guest_size\":%llu,\"caps\":[\"read\"%s],\"limits\":{\"max_message\":%u,\"max_ranges\":%u,\"max_read_bytes\":%u,\"max_pending\":%u,\"max_clients\":%u}}",
+        (unsigned long long)r->guest_size, g_can_pause ? ",\"pause\"" : "", MAX_IN, MAX_RANGES, MAX_READ_BYTES, MAX_PENDING, MAX_CLIENTS);
   cl_queue(i, &b); free(b.p); }
 static void send_read(Req *q) {
+  if (q->kind == K_EVENT) { Buf b = {0}; b_add(&b, q->text, strlen(q->text));
+    for (int i = 0; i < MAX_CLIENTS; i++) if (g_cl[i].fd >= 0) cl_queue(i, &b);
+    free(b.p); return; }
   int i = q->client; if (g_cl[i].fd < 0 || g_cl[i].gen != q->gen) return;
   g_cl[i].pending--;
   Buf b = {0};
+  if (q->kind != K_READ) {
+    b_fmt(&b, "{\"type\":\"%s\",\"id\":%llu,\"ok\":true,\"paused\":%s,\"frame\":%llu,\"time_ns\":%llu}", q->kind == K_PAUSE ? "pause" : "resume",
+          (unsigned long long)q->id, q->paused_now ? "true" : "false", (unsigned long long)q->frame, (unsigned long long)q->time_ns);
+    cl_queue(i, &b); free(b.p); return; }
   b_fmt(&b, "{\"type\":\"read\",\"id\":%llu,\"frame\":%llu,\"time_ns\":%llu,\"presents_since_last\":%llu,\"frame_cost_ns\":%llu,\"wait_ns\":%llu,\"results\":[",
         (unsigned long long)q->id, (unsigned long long)q->frame, (unsigned long long)q->time_ns, (unsigned long long)q->psl,
         (unsigned long long)q->cost_ns, (unsigned long long)(q->time_ns - q->queued_ns));
@@ -208,7 +240,16 @@ static void handle(int i, const char *m, size_t n) {
     if (!j_ch(&j, ',')) { j.err = 1; break; } }
   j_ws(&j); if (!j.err && j.s != j.e) j.err = 1;
   if (j.err) { send_error(i, has_id, id, "bad_json", "not a JSON object of the expected shape"); free(q); return; }
-  if (strcmp(type, "read")) { send_error(i, has_id, id, "unknown_type", type[0] ? "this server knows only read" : "no type"); free(q); return; }
+  if (g_can_pause && (!strcmp(type, "pause") || !strcmp(type, "resume"))) {
+    if (!has_id) { send_error(i, 0, 0, "bad_request", "pause and resume need an integer id"); free(q); return; }
+    if (g_cl[i].pending >= MAX_PENDING) { send_error(i, 1, id, "busy", "limits.max_pending requests already wait for a frame"); free(q); return; }
+    q->kind = type[0] == 'p' ? K_PAUSE : K_RESUME;
+    hold(q->kind == K_PAUSE, "request");
+    q->hold_gen = __atomic_load_n(&g_hold_gen, __ATOMIC_ACQUIRE);
+    q->client = i; q->gen = g_cl[i].gen; q->id = id; q->queued_ns = now_ns(); g_cl[i].pending++;
+    pthread_mutex_lock(&g_lock); Req **t = &g_pending; while (*t) t = &(*t)->next; *t = q; pthread_mutex_unlock(&g_lock);
+    return; }
+  if (strcmp(type, "read")) { send_error(i, has_id, id, "unknown_type", type[0] ? (g_can_pause ? "this server knows read, pause and resume" : "this server knows only read") : "no type"); free(q); return; }
   if (!has_id) { send_error(i, 0, 0, "bad_request", "read needs an integer id"); free(q); return; }
   if (!has_ranges || !q->n) { send_error(i, 1, id, "bad_request", "read needs ranges: [[addr, len], ...], at least one"); free(q); return; }
   if (q->n > MAX_RANGES) { send_error(i, 1, id, "too_large", "more ranges than limits.max_ranges"); free(q); return; }
@@ -240,12 +281,17 @@ static void cl_read(int i) {
 static void accept_one(void) {
   int fd = accept4(g_listen, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK); if (fd < 0) return;
   struct ucred u; socklen_t ul = sizeof u;
-  if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &u, &ul) || u.uid != geteuid()) { close(fd); return; }   /* same user only */
+  if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &u, &ul) || (u.uid != geteuid() && u.uid != 0)) { close(fd); return; }   /* same user or root */
   int i; for (i = 0; i < MAX_CLIENTS && g_cl[i].fd >= 0; i++) {}
   if (i == MAX_CLIENTS) { static const char m[] = "{\"type\":\"error\",\"id\":null,\"code\":\"busy\",\"message\":\"limits.max_clients are connected\"}";
     Buf b = {0}; b_add(&b, m, sizeof m - 1);
     uint8_t h[4] = {(uint8_t)b.n, (uint8_t)(b.n >> 8), 0, 0}; (void)!send(fd, h, 4, MSG_NOSIGNAL | MSG_DONTWAIT); (void)!send(fd, b.p, b.n, MSG_NOSIGNAL | MSG_DONTWAIT); free(b.p); close(fd); return; }
-  g_cl[i].fd = fd; send_hello(i); cl_flush(i); }
+  g_cl[i].fd = fd; send_hello(i);
+  if (g_can_pause) {   /* the hold state now, so a client that connects while held knows it */
+    Buf b = {0}; b_fmt(&b, "{\"type\":\"event\",\"name\":\"paused\",\"paused\":%s,\"time_ns\":%llu,\"cause\":\"connect\"}",
+                       __atomic_load_n(&g_paused_seen, __ATOMIC_ACQUIRE) ? "true" : "false", (unsigned long long)now_ns());
+    cl_queue(i, &b); free(b.p); }
+  cl_flush(i); }
 
 static void *server(void *u) {
   (void)u;
@@ -260,7 +306,7 @@ static void *server(void *u) {
       if (idx[k] == -1) accept_one();
       else if (idx[k] == -2) { char t[64]; while (read(g_wake[0], t, sizeof t) > 0) {}
         pthread_mutex_lock(&g_lock); Req *d = g_done; g_done = NULL; g_done_tail = &g_done; pthread_mutex_unlock(&g_lock);
-        while (d) { Req *n = d->next; send_read(d); free(d->data); free(d); d = n; }
+        while (d) { Req *n = d->next; send_read(d); free(d->data); free(d->text); free(d); d = n; }
         if (__atomic_load_n(&g_stat_ready, __ATOMIC_ACQUIRE)) { uint32_t *w = g_stat;
           for (int a = 1; a < 1000; a++) { uint32_t x = w[a]; int b = a; while (b && w[b - 1] > x) { w[b] = w[b - 1]; b--; } w[b] = x; }
           fprintf(stderr, "chk_socket: read service over 1000 frames (to frame %llu): median %.1f us, max %.1f us\n",
@@ -275,9 +321,19 @@ static void *server(void *u) {
 /* ---------------------------------------------------------------- layer 0 entry points */
 static void cleanup(void) { if (g_listen >= 0 && g_path[0]) unlink(g_path); }
 static int fail(const char *what) { fprintf(stderr, "chk_socket: %s (errno %d)\n", what, errno); return 1; }
+static uint64_t env_u64(const char *name, uint64_t def, uint64_t max) {
+  const char *e = getenv(name); if (!e || !*e) return def;
+  char *end; unsigned long long v = strtoull(e, &end, 0); if (*end || v > max) { fprintf(stderr, "chk_socket: %s=%s ignored\n", name, e); return def; }
+  return v; }
+static uint64_t g_chord = 1u << 11, g_resume = (1u << 1) | (1u << 11);   /* npad bits: - ; B or - */
+static uint64_t g_chord_ns = 500000000ull;
 int chk_module_load(const struct chk_runtime_info *info) {
   if (!info || info->abi_version < 1 || info->struct_size < sizeof(struct chk_runtime_info)) return 2;
   g_ri = info;
+  g_can_pause = info->abi_version >= 2 && chk_hold != NULL;
+  g_chord = env_u64("CHK_PAUSE_BUTTONS", g_chord, 0xFFFF);      /* 0: no chord (requests only) */
+  g_chord_ns = env_u64("CHK_PAUSE_HOLD_MS", 500, 10000) * 1000000ull;
+  g_resume = env_u64("CHK_RESUME_BUTTONS", g_resume, 0xFFFF);   /* 0: no button resumes */
   for (int i = 0; i < MAX_CLIENTS; i++) g_cl[i].fd = -1;
   const char *x = getenv("XDG_RUNTIME_DIR");
   if (!x || x[0] != '/') { fprintf(stderr, "chk_socket: XDG_RUNTIME_DIR is not set: no socket\n"); return 3; }
@@ -306,29 +362,93 @@ int chk_module_load(const struct chk_runtime_info *info) {
   pthread_t th; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
   if (pthread_create(&th, &at, server, NULL)) { fail("thread"); return 10; }
   atexit(cleanup);
-  fprintf(stderr, "chk_socket: listening on %s\n", g_path);
+  fprintf(stderr, "chk_socket: listening on %s%s\n", g_path, g_can_pause ? " (pause on)" : "");
   return 0; }
 
-/* The game's main thread, once per frame: run every pending read here, so its bytes come from one finished frame.
-   It never waits: when the server thread holds the lock, new reads wait for the next frame and finished ones are kept
-   (g_hold) until a later frame can hand them over. */
+/* An event for every client, made on any thread. */
+static Req *event_req(Buf *b) { Req *q = calloc(1, sizeof *q); if (!q || b->bad) { free(q); free(b->p); return NULL; } q->kind = K_EVENT; q->text = b->p; return q; }
+
+/* The game's main thread, once per frame (and about every 16.7 ms while held): run every pending read here, so its
+   bytes come from one finished frame; answer pause and resume once the hold state matches (or a later ask replaced
+   them); say when the hold state changed. It never waits: when the server thread holds the lock, new requests wait
+   for the next call and finished ones are kept (g_hold) until a later call can hand them over. */
+static Req *g_waiting;              /* game thread only: pause and resume requests not answered yet */
 static void hand_over(Req *q) { if (!q) return; *g_done_tail = q; while (q->next) q = q->next; g_done_tail = &q->next; }
+static void append(Req ***tail, Req *r) { r->next = NULL; **tail = r; *tail = &r->next; }
 void chk_frame(const struct chk_frame_info *f) {
   uint64_t t0 = now_ns();
-  if (pthread_mutex_trylock(&g_lock)) return;
-  Req *q = g_pending; g_pending = NULL;
-  int wake = g_hold != NULL; hand_over(g_hold); g_hold = NULL;
-  pthread_mutex_unlock(&g_lock);
-  if (q) {
-    for (Req *r = q; r; r = r->next) { size_t off = 0;
-      for (uint32_t k = 0; k < r->n; k++) { r->rc[k] = chk_guest_read(r->addr[k], r->data + off, r->len[k]); off += r->len[k]; } }
-    uint64_t cost = now_ns() - t0;
+  Req *done = NULL, **dt = &done;
+  if (g_can_pause && (int)f->paused != g_paused_seen) {   /* the hold started or ended at this call */
+    __atomic_store_n(&g_paused_seen, (int)f->paused, __ATOMIC_RELEASE);
+    Buf b = {0}; b_fmt(&b, "{\"type\":\"event\",\"name\":\"paused\",\"paused\":%s,\"frame\":%llu,\"time_ns\":%llu,\"cause\":", f->paused ? "true" : "false",
+                       (unsigned long long)f->frame, (unsigned long long)f->time_ns);
+    b_str(&b, __atomic_load_n(&g_cause, __ATOMIC_ACQUIRE)); B_LIT(&b, "}");
+    Req *e = event_req(&b); if (e) append(&dt, e); }
+  Req *q = NULL; int wake = g_hold != NULL;
+  if (!pthread_mutex_trylock(&g_lock)) { q = g_pending; g_pending = NULL; hand_over(g_hold); g_hold = NULL; pthread_mutex_unlock(&g_lock); }
+  else wake = 0;
+  { Req **t = &g_waiting; while (*t) t = &(*t)->next; *t = q; q = g_waiting; g_waiting = NULL; }   /* earlier first */
+  Req **wt = &g_waiting; int reads = 0;
+  unsigned gen = __atomic_load_n(&g_hold_gen, __ATOMIC_ACQUIRE);
+  for (Req *r = q, *n; r; r = n) { n = r->next;
+    if (r->kind == K_READ) { size_t off = 0; reads = 1;
+      for (uint32_t k = 0; k < r->n; k++) { r->rc[k] = chk_guest_read(r->addr[k], r->data + off, r->len[k]); off += r->len[k]; }
+      append(&dt, r); continue; }
+    if ((r->kind == K_PAUSE) == (f->paused != 0) || r->hold_gen != gen) { r->paused_now = f->paused != 0; append(&dt, r); }
+    else append(&wt, r); }
+  uint64_t cost = now_ns() - t0;
+  if (reads) {
     static int stats = -1; if (stats < 0) stats = getenv("CHK_SOCKET_STATS") != NULL;
     if (stats) {   /* CHK_SOCKET_STATS=1: the read service time per frame that had reads; the server thread logs it */
       static uint32_t v[1000]; static int n; v[n++] = cost > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)cost;
       if (n == 1000) { n = 0; if (!__atomic_load_n(&g_stat_ready, __ATOMIC_ACQUIRE)) {
-        memcpy(g_stat, v, sizeof v); g_stat_frame = f->frame; __atomic_store_n(&g_stat_ready, 1, __ATOMIC_RELEASE); } } }
-    for (Req *r = q; r; r = r->next) { r->frame = f->frame; r->time_ns = f->time_ns; r->psl = f->presents_since_last; r->cost_ns = cost; }
-    if (!pthread_mutex_trylock(&g_lock)) { hand_over(q); pthread_mutex_unlock(&g_lock); wake = 1; }
-    else g_hold = q; }
+        memcpy(g_stat, v, sizeof v); g_stat_frame = f->frame; __atomic_store_n(&g_stat_ready, 1, __ATOMIC_RELEASE); } } } }
+  for (Req *r = done; r; r = r->next) { r->frame = f->frame; r->time_ns = f->time_ns; r->psl = f->presents_since_last; r->cost_ns = cost; }
+  if (done) {
+    if (!pthread_mutex_trylock(&g_lock)) { hand_over(g_hold); g_hold = NULL; hand_over(done); pthread_mutex_unlock(&g_lock); wake = 1; }
+    else { Req **t = &g_hold; while (*t) t = &(*t)->next; *t = done; } }
   if (wake) (void)!write(g_wake[1], "w", 1); }
+
+/* The runtime's input thread, at every controller poll (ABI 2). The chord: its buttons are kept from the game from the
+   first press; held for g_chord_ns they pause, let go sooner they reach the game as one 120 ms press. While held, a new
+   press of a resume button (after the buttons that paused are let go) resumes, and pad events go out. What is still
+   held when the game goes on stays hidden from it until let go. */
+static void pad_event(const struct chk_input *in, uint64_t pressed, uint64_t released, const uint64_t *down_ns) {
+  Buf b = {0};
+  b_fmt(&b, "{\"type\":\"event\",\"name\":\"pad\",\"time_ns\":%llu,\"buttons\":%llu,\"pressed\":%llu,\"released\":%llu,\"lx\":%d,\"ly\":%d,\"rx\":%d,\"ry\":%d,\"held_ms\":[",
+        (unsigned long long)in->time_ns, (unsigned long long)in->buttons, (unsigned long long)pressed, (unsigned long long)released, in->lx, in->ly, in->rx, in->ry);
+  for (int k = 0; k < 16; k++) b_fmt(&b, "%s%llu", k ? "," : "", down_ns[k] ? (unsigned long long)((in->time_ns - down_ns[k]) / 1000000ull) : 0ull);
+  B_LIT(&b, "]}");
+  Req *e = event_req(&b); if (!e) return;
+  pthread_mutex_lock(&g_lock); hand_over(e); pthread_mutex_unlock(&g_lock);
+  (void)!write(g_wake[1], "w", 1); }
+void chk_input(struct chk_input *in) {
+  if (!g_can_pause) return;
+  static uint64_t prev, down_ns[16], own_t0, tap_until, tap_bits, latch; static int owning, fired, need_release, was_want, was_held;
+  static int32_t plx, ply, prx, pry;
+  uint64_t cur = in->buttons, now = in->time_ns, pressed = cur & ~prev, released = prev & ~cur;
+  for (int k = 0; k < 16; k++) { if (pressed >> k & 1) down_ns[k] = now; else if (!(cur >> k & 1)) down_ns[k] = 0; }
+  int want = __atomic_load_n(&g_want, __ATOMIC_ACQUIRE);
+  if (!want) {
+    if (was_want) { latch |= cur; owning = 0; }   /* resumed: what is held now stays hidden until let go */
+    if (g_chord && !owning && (pressed & g_chord) && (in->game_buttons & pressed & g_chord)) { owning = 1; fired = 0; own_t0 = now; }   /* (not when the game would not get it anyway: a skippable cutscene's hold -) */
+    if (owning) {
+      if (!fired && (cur & g_chord) == g_chord && now - own_t0 >= g_chord_ns) { fired = 1; need_release = 1; hold(1, "chord"); want = 1; }
+      else if (!(cur & g_chord)) { owning = 0; if (!fired) { tap_bits = g_chord; tap_until = now + 120000000ull; } } }
+  } else {
+    if (!was_want && !owning) need_release = 0;   /* paused by a request: any new press counts */
+    owning = 0;
+    if (need_release) { if (!(cur & (g_chord | g_resume))) need_release = 0; }
+    else if (pressed & g_resume) { hold(0, "button"); want = 0; latch |= cur; } }
+  was_want = want;
+  uint64_t gb = in->game_buttons;
+  if (owning || fired) gb &= ~g_chord;
+  if (fired && !(cur & g_chord)) fired = 0;
+  if (tap_until && now < tap_until) gb |= tap_bits; else tap_until = 0;
+  latch &= cur; gb &= ~latch;
+  in->game_buttons = gb;
+  int held = in->held || want;
+  if (held) {   /* pad events: the whole state on entry, then each change */
+    int moved = abs(in->lx - plx) >= STICK_STEP || abs(in->ly - ply) >= STICK_STEP || abs(in->rx - prx) >= STICK_STEP || abs(in->ry - pry) >= STICK_STEP;
+    if (!was_held || pressed || released || moved) { pad_event(in, pressed, released, down_ns); plx = in->lx; ply = in->ly; prx = in->rx; pry = in->ry; } }
+  was_held = held; prev = cur; }
