@@ -58,6 +58,7 @@ typedef struct {
   AVoice *voices;AMix mix[AM];u8 resources[AR][0x70];u8 resource_valid[AR];
   float *samples;u8 sink_inputs[AC];u32 sink_count;u64 ticks;int logged_voice,logged_routes;
   float downmix[4];AEffect effect[AE];u32 effect_count;
+  u8 hold_quiet;   /* companion hold: 1 = faded out */
 } ARenderer;
 static void atrace_voice(const char*event,u32 id,AVoice*v,const u8*vi,const u8*wb){
   static int checked;static FILE*f;if(!checked){checked=1;const char*p=getenv("SWR_AUDIO_VOICE_CSV");if(p&&*p){f=fopen(p,"w");if(f)fprintf(f,"ns,event,id,played,consumed,queued,state,rate,format,address,bytes,start,end,loop,eos,context,context_bytes,first16\n");}}
@@ -676,7 +677,12 @@ static int at_voice_type(const AtSlot*t,const u8*vi){
 void audio_render(SvcObj*o,const u32*ih,const u8*input,u64 size,const u8*voices,u32 count,u8*status){
   audio_eos_env();
   if(!o->u[4]){ARenderer*r=calloc(1,sizeof *r);if(!r)return;r->voices=calloc(AV,sizeof(AVoice));r->samples=calloc(AM*24*AF,sizeof(float));if(!r->voices||!r->samples){free(r->voices);free(r->samples);free(r);return;}o->u[4]=(u64)(size_t)r;}
-  ARenderer*r=(ARenderer*)(size_t)o->u[4];aroutes(r,ih,input,size);const AtSlot*at=at_frame();u32 at_active[AT_N]={0};aroute_trace(r,ih,input,size,voices,count);memset(r->samples,0,AM*24*AF*sizeof(float));u32 active=0;
+  /* companion hold (companion.c): the first chunk after the hold fades out over its 5 ms, then the voices stop where
+     they are and silence goes out; the first chunk after the release fades in. No module: g_held stays 0, gain 1 */
+  ARenderer*r=(ARenderer*)(size_t)o->u[4];
+  extern int companion_held(void); int quiet=companion_held()!=0; float g0= r->hold_quiet? 0.f : 1.f, g1= quiet? 0.f : 1.f; r->hold_quiet=(u8)quiet;
+  int frozen= g0==0 && g1==0;
+  aroutes(r,ih,input,size);const AtSlot*at=at_frame();u32 at_active[AT_N]={0};aroute_trace(r,ih,input,size,voices,count);memset(r->samples,0,AM*24*AF*sizeof(float));u32 active=0;
   for(u32 i=0;i<count;i++){const u8*vi=voices+i*0x170;u32 id=au32(vi)&(AV-1);AVoice*v=&r->voices[id];u8 in_use=vi[9],play=vi[0xA];
     if(vi[8]){atrace_voice("new",id,v,vi,NULL);aclear(v,1);memset(v,0,sizeof *v);}
     if(!in_use){if(v->nq){atrace_voice("unused",id,v,vi,NULL);aclear(v,1);}v->was_playing=0;}
@@ -689,7 +695,7 @@ void audio_render(SvcObj*o,const u32*ih,const u8*input,u64 size,const u8*voices,
       for(u8 n=vi[0x159];n&&v->nq;n--){apop(v);v->position=0;}
       if(play==1&&v->was_playing){atrace_voice("stop",id,v,vi,NULL);aclear(v,1);memset(v->filter,0,sizeof v->filter);}
       v->was_playing=play!=1;
-      if(play==0&&v->nq&&o->u[3]==0){active++;u32 rate=au32(vi+0xC);float pitch=af32(vi+0x1C),volume=af32(vi+0x20)*adam_crackle_gain(vi);if(!rate||rate>192000)rate=48000;if(!(pitch>0)||pitch>8)pitch=1;
+      if(play==0&&v->nq&&o->u[3]==0&&!frozen){active++;u32 rate=au32(vi+0xC);float pitch=af32(vi+0x1C),volume=af32(vi+0x20)*adam_crackle_gain(vi);if(!rate||rate>192000)rate=48000;if(!(pitch>0)||pitch>8)pitch=1;
         double*ate=NULL;if(at){int ty=at_voice_type(at,vi);volume*=g_at_gain[ty];at_active[ty]++;if(g_at_trace>0)ate=&g_at_energy[ty];}   /* [Audio] *_volume per type */
         double step=(double)rate*pitch/48000.0;u32 mix=au32(vi+0x58);if(mix>=AM)mix=0;u32 nc=r->mix[mix].valid?r->mix[mix].count:2;if(nc>24)nc=24;
         if(!r->logged_voice){r->logged_voice=1;LOG("audio: first voice %u, format %u, %u channels, %u Hz, volume %.3f, mix %u, %u buffers\n",id,vi[0xB],au32(vi+0x18),rate,volume,mix,v->nq);}
@@ -734,7 +740,7 @@ void audio_render(SvcObj*o,const u32*ih,const u8*input,u64 size,const u8*voices,
     {static int checked;static FILE*csv;if(!checked){checked=1;const char*e=getenv("SWR_AUDIO_MIX_CSV");if(e&&*e){csv=fopen(e,"w");if(csv)fprintf(csv,"ns,tick,active,sink_count,input,source,rms,peak\n");}}
       if(csv&&r->ticks%40==0){for(u32 ch=0;ch<r->sink_count;ch++){u32 source=r->sink_inputs[ch];if(source>=24)continue;double sum=0;float peak=0;for(int n=0;n<AF;n++){float value=r->samples[(size_t)source*AF+n]*final_volume;sum+=(double)value*value;if(fabsf(value)>peak)peak=fabsf(value);}fprintf(csv,"%llu,%llu,%u,%u,%u,%u,%.8f,%.8f\n",(unsigned long long)plat_ns(),(unsigned long long)r->ticks,active,r->sink_count,ch,source,sqrt(sum/AF),peak);}fflush(csv);}}
     for(int n=0;n<AF;n++)for(int ch=0;ch<2;ch++){float sample=g_opt_audio_mono?(astereo_sample(r,n,0,final_volume)+astereo_sample(r,n,1,final_volume))*0.5f   /* mono: the same for both */
-                                                :astereo_sample(r,n,ch,final_volume);if(!isfinite(sample))sample=0;float absolute=fabsf(sample);if(absolute>peak)peak=absolute;if(sample>0.9999695f)sample=0.9999695f;if(sample< -1)sample= -1;pcm[n*2+ch]=(i16)lrintf(sample*32768);}
+                                                :astereo_sample(r,n,ch,final_volume);if(!isfinite(sample))sample=0;if(g0!=1||g1!=1)sample*=g0+(g1-g0)*((float)(n+1)/AF);   /* companion hold fade */float absolute=fabsf(sample);if(absolute>peak)peak=absolute;if(sample>0.9999695f)sample=0.9999695f;if(sample< -1)sample= -1;pcm[n*2+ch]=(i16)lrintf(sample*32768);}
     {int sent6=0;
 #if defined(_WIN32) && !defined(__TINYC__)
       if(g_opt_audio_51&&r->sink_count==6){i16 pcm6[AF*6];   /* audio_channels=5.1: the six sink channels as they are */

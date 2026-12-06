@@ -366,6 +366,24 @@ static void test_window_shot() {
     gpu_gl_state_dirty();
 }
 
+// companion hold (runtime companion.c): the frame that stays on screen while a companion module holds the game, dimmed
+// a little with PAUSE in the middle. Only with a module installed; without one companion_overlay_on() is always 0
+extern "C" int companion_overlay_on(void);
+static void draw_pause(float w, float h) {
+    ImDrawList* d = ImGui::GetForegroundDrawList();
+    d->AddRectFilled(ImVec2(0, 0), ImVec2(w, h), IM_COL32(0, 0, 0, 89));   // about 35 % darker
+    ImFont* f = g_fonts.head ? g_fonts.head : ImGui::GetFont();
+    float size = std::max(24.0f, h * 0.06f), track = size * 0.18f;       // spaced capitals, Dread's menu headings
+    const char* word = "PAUSE"; float tw = 0;
+    for (const char* c = word; *c; c++) tw += f->CalcTextSizeA(size, FLT_MAX, 0, c, c + 1).x + (c[1] ? track : 0);
+    float x = (w - tw) * 0.5f, y = (h - size) * 0.5f;
+    for (const char* c = word; *c; c++) {
+        d->AddText(f, size, ImVec2(x + size * 0.04f, y + size * 0.04f), IM_COL32(0, 0, 0, 140), c, c + 1);   // soft shadow
+        d->AddText(f, size, ImVec2(x, y), IM_COL32(235, 240, 245, 255), c, c + 1);
+        x += f->CalcTextSizeA(size, FLT_MAX, 0, c, c + 1).x + track;
+    }
+}
+
 /* one menu frame up to ImGui::Render, for either renderer: false = closed (nothing to draw). vk: native Vulkan draws
    the result (ov_vk_frame below), else ImGui's OpenGL3 backend */
 static bool ov_begin(int w, int h, bool vk) {
@@ -378,8 +396,8 @@ static bool ov_begin(int w, int h, bool vk) {
         if (open && g_vals.empty()) g_vals = g_q.vals;
     }
     static bool was_open;
-    if (!open) { if (was_open) { was_open = false; g_vals.clear(); g_rev.active = false; g_quit_confirm = false; } return false; }
-    if (!was_open) { was_open = true; g_t_open = ImGui::GetCurrentContext() ? ImGui::GetTime() : 0; g_tab_changed = true; { Lock k; g_vals = g_q.vals; }
+    if (!open) { if (was_open) { was_open = false; g_vals.clear(); g_rev.active = false; g_quit_confirm = false; } if (!companion_overlay_on()) return false; }
+    if (open && !was_open) { was_open = true; g_t_open = ImGui::GetCurrentContext() ? ImGui::GetTime() : 0; g_tab_changed = true; { Lock k; g_vals = g_q.vals; }
         { static const char* t = getenv("SWR_TEST_OV_TAB"); if (t && *t) g_tab = atoi(t) % NTABS; }   // test only: open on that tab
         // #78: the key-up of the Esc that closed the menu last time never reached it (closed menus get no keys), so ImGui
         // still held Esc and its key repeat "pressed" it on the first frame: the menu closed again at once
@@ -415,6 +433,7 @@ static bool ov_begin(int w, int h, bool vk) {
     float sc = std::max(std::min(0.85f, w / 1500.0f), std::max(0.55f, std::min(2.2f, std::min(h / 1080.0f, w / 1700.0f))));   /* 720p: readable (#48) */ if (fabsf(sc - g_scale) > 0.01f) apply_style(sc);
     if (!vk) ImGui_ImplOpenGL3_NewFrame();
     ImGui::NewFrame();
+    if (!open) { draw_pause((float)w, (float)h); ImGui::Render(); return true; }   // the companion hold's overlay only
     nav_frame_begin();
     g_row.pad_left = left || ImGui::IsKeyPressed(ImGuiKey_LeftArrow); g_row.pad_right = right || ImGui::IsKeyPressed(ImGuiKey_RightArrow); g_row.confirm = act[NAV_CONFIRM];
     g_row.accel = (left || right) ? nav_accel(rep) : 1;
@@ -502,7 +521,7 @@ void vk_textures(ImDrawData* dd) {
 
 /* the renderer's GPU thread, once per present: 1 = the menu is open and f says what to draw */
 extern "C" int ov_vk_frame(OvVkFrame* f) {
-    if (!g_q.open && !g_ready) return 0;
+    if (!g_q.open && !g_ready && !companion_overlay_on()) return 0;
     int w = 1, h = 1; backend_window_size(&w, &h);
     if (!ov_begin(w, h, true)) return 0;
     ImDrawData* dd = ImGui::GetDrawData();

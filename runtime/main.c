@@ -229,9 +229,34 @@ static void ff_poll(void){ static double cur=1.0; static int on, seen, pad_prev;
   if(want!=cur){ cur=want; ff_set(want); LOG("%s: game clock x%.2f\n",want<1.0? "slow motion" : "fast forward",want);
     { extern void backend_ff_status(int,int); backend_ff_status(want>1.0,(int)want); } } }
 
-u64 guest_ns(void){
-  u64 r=plat_ns()-g_t0, v;
+/* Companion hold (companion.c, only when a companion module asks for it): the guest clock stops while the runtime
+   holds the game, and runs on from the same value afterwards, in both domains (ns here, ticks in rt_ticks). A seqlock,
+   so readers never lock and never step back: a reader whose clock read overlaps a change reads again. Unused (one
+   predictable branch on g_hold_used) until the first hold. */
+static volatile int g_hold_used; static volatile u32 g_hold_seq; static int g_hold_on;
+static u64 g_hold_ns_at, g_hold_ns_sub, g_hold_tk_at, g_hold_tk_sub;
+static u64 hold_apply(u64 v, int ticks){
+  for(;;){ u32 s=__atomic_load_n(&g_hold_seq,__ATOMIC_ACQUIRE); if(s&1) continue;
+    u64 o= g_hold_on? (ticks? g_hold_tk_at : g_hold_ns_at) : v-(ticks? g_hold_tk_sub : g_hold_ns_sub);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if(__atomic_load_n(&g_hold_seq,__ATOMIC_RELAXED)==s) return o; } }
+static u64 guest_ns_base(u64 r);
+static u64 ticks_base(void);
+void guest_clock_hold(int on){   /* companion.c, the game's main thread */
+  if(!!on==g_hold_on) return;
+  __atomic_add_fetch(&g_hold_seq,1,__ATOMIC_ACQ_REL);   /* odd: readers wait */
+  u64 n=guest_ns_base(plat_ns()-g_t0), t=ticks_base();
+  if(on){ g_hold_ns_at=n-g_hold_ns_sub; g_hold_tk_at=t-g_hold_tk_sub; }
+  else { g_hold_ns_sub=n-g_hold_ns_at; g_hold_tk_sub=t-g_hold_tk_at; }
+  g_hold_on=!!on; g_hold_used=1;
+  __atomic_add_fetch(&g_hold_seq,1,__ATOMIC_ACQ_REL); }
+
+static u64 guest_ns_base(u64 r){ u64 v;
   if(!g_vt_mi){ v=r; if(g_ff_used){ pm_lock(&g_ff_m); v=r+(u64)ff_off(r); pm_unlock(&g_ff_m); } } else { pm_lock(&g_vt_m); v=guest_ns_raw(r); pm_unlock(&g_vt_m); }
+  return v; }
+u64 guest_ns(void){
+  u64 r=plat_ns()-g_t0, v=guest_ns_base(r);
+  if(UNLIKELY(g_hold_used)) v=hold_apply(v,0);
   u64 m=__atomic_load_n(&g_vt_max,__ATOMIC_RELAXED);
   while(v>m){ if(__atomic_compare_exchange_n(&g_vt_max,&m,v,0,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) return v; }
   return m; }
@@ -268,8 +293,9 @@ u64 g_t0_ticks;   /* tick-domain counterpart of g_t0, taken right after it */
    multiply-shift, instead of guest_ns() (double divide + a CAS on a global every thread contends on,
    which the game's busy-wait frame limiter hammers) and a second double multiply. Same epoch, same
    19.2 MHz rate, same truncation. The F7 smooth-recording clock (g_vt_mi) keeps the old path. */
+static u64 ticks_base(void){ return plat_ticks_raw()-g_t0_ticks; }
 static u64 rt_ticks(void){
-  u64 value= LIKELY(!g_vt_mi && !g_ff_used)? plat_ticks_raw()-g_t0_ticks : (u64)((double)guest_ns()*0.0192);
+  u64 value= LIKELY(!g_vt_mi && !g_ff_used)? (LIKELY(!g_hold_used)? plat_ticks_raw()-g_t0_ticks : hold_apply(ticks_base(),1)) : (u64)((double)guest_ns()*0.0192);
   /* Observation only: layout resolved from F_8085CB8 in this game's C.
      No clock changes or sleeps; validate mapped storage before reading. */
   {static int checked;static FILE*f;static int frame=-1;static u64 polls;
@@ -906,7 +932,9 @@ void vi_show_buffer(u32 nvmap_id, u32 offset, u32 w, u32 h, u32 pitch, u32 layou
   if(g_vt_on){ u64 per= g_opt_fps>=60 && g_opt_fps<=240? 1000000000ull/(u64)g_opt_fps : 16666667ull;
     static u64 last_g; u64 g=guest_ns(), next=last_g+per, t0=plat_ns();
     if(last_g && g<next && next-g<per*2){ while(g<next && plat_ns()-t0<1000000000ull){ plat_sleep_ns(500000); g=guest_ns(); } }
-    g=guest_ns(); last_g= (last_g && g-last_g<2*per)? next : g; g_last_present=plat_ns(); return; }
+    g=guest_ns(); last_g= (last_g && g-last_g<2*per)? next : g; g_last_present=plat_ns();
+    { extern void companion_frame(void); companion_frame(); }   /* companion.c: chk_frame, main thread only */
+    return; }
   {extern int gpu_gl_present_pacing(void);extern void gpu_gl_frame_consumed(void);
     { extern int snxvk_pacing(void); if(snxvk_pacing()){ g_last_present=plat_ns(); goto limiter_finished; } }   /* native Vulkan paces before its present */
     if(g_gl && gpu_gl_present_pacing()){
@@ -927,6 +955,7 @@ void vi_show_buffer(u32 nvmap_id, u32 offset, u32 w, u32 h, u32 pitch, u32 layou
     now=plat_ns();if(limiter_trace&&trace_sleep)trace_actual=now-trace_begin;
     g_last_present= (g_last_present && now-g_last_present<2*per)? next : now; }
 limiter_finished:
+  { extern void companion_frame(void); companion_frame(); }   /* companion.c: chk_frame, main thread only */
   if(limiter_trace){extern u64 kernel_current_thread_id(void);u64 end=plat_ns();
     fprintf(limiter_trace,"%d,%llu,%llu,%llu,%llu,%llu,%.6f,%.6f,%llu\n",g_frames,(unsigned long long)kernel_current_thread_id(),(unsigned long long)trace_enter,(unsigned long long)trace_enqueued,(unsigned long long)trace_begin,(unsigned long long)end,trace_sleep/1e6,trace_actual/1e6,(unsigned long long)trace_deadline);
     if((++trace_rows&255)==0)fflush(limiter_trace);
@@ -1277,6 +1306,7 @@ int swr_main(int argc, char** argv){
   if(loader_load()) fatal("Could not load the game executables from %sexefs/",g_datadir);
   { extern void cheats_init(void); cheats_init(); }   /* cheats.c: <game>_data/cheats/*.txt */
   { extern void amiibo_init(void); amiibo_init(); }   /* amiibo.c: <game>_data/amiibo/*.bin */
+  { extern void companion_init(void); companion_init(); }   /* companion.c: <game>_data/companion/ */
   { /* npdm SystemResourceSize; newer SDKs only init their VM allocator when > 0 */
     extern u64 g_sysres_size; char q[1200]; snprintf(q,sizeof q,"%sexefs/main.npdm",g_datadir); FILE* f=fopen(q,"rb");
     if(f){ u8 h[0x20]; if(fread(h,1,0x20,f)==0x20 && !memcmp(h,"META",4)){ u32 v; memcpy(&v,h+0x14,4); g_sysres_size=v; } fclose(f); }
@@ -1306,7 +1336,7 @@ int swr_main(int argc, char** argv){
     { extern int g_opt_diag; if(g_opt_diag && (tick==60*20 || tick==60*40)){ extern void gpu_gl_dump_rts(void); gpu_gl_dump_rts(); } }
     { static int at=-2; if(at==-2){ const char* e=getenv("SWR_DUMP_RTS_AT_FRAME"); at= e? atoi(e) : -1; }   /* test only: dump render targets once at this guest frame */
       if(at>0 && g_frames>=at){ at=-1; extern void gpu_gl_dump_rts(void); gpu_gl_dump_rts(); } }
-    { static int last_frames=-1, still=0, dumps=0; if(g_frames!=last_frames){ last_frames=g_frames; still=0; }
+    { static int last_frames=-1, still=0, dumps=0; extern int companion_held(void); if(g_frames!=last_frames || companion_held()){ last_frames=g_frames; still=0; }
       else if(++still==60*15 && dumps<4){ dumps++; still=0; extern void kernel_dump_threads(void);
         LOG("warning: %d s without a new image (frames=%d, GPU submits=%llu)\n",15,g_frames,(unsigned long long)g_gpu_submits); kernel_dump_threads(); } }
     next+=16666667ull; u64 now=plat_ns();
