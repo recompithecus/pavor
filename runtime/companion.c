@@ -202,6 +202,23 @@ void chk_hold(int on){ __atomic_store_n(&g_hold_req,!!on,__ATOMIC_RELEASE); }
 int companion_held(void){ return g_held; }
 /* ABI 3: the module's allow window for new voices during a hold (audio.c): only voices that start before it ends play */
 static volatile u64 g_audio_allow_until;
+/* ABI 3 (dualpause4): a short rumble pulse of the module's own, layered on the game's rumble by the backend's
+   controller poll (backend_x11.c video_poll, the input thread, which runs while the game is held) */
+volatile int g_pad_rumble=-1;   /* backend: 1 the pad has motors, 0 not (SDL says so, or a rumble call failed), -1 no pad yet */
+static volatile u64 g_rb_t0; static volatile u32 g_rb_on, g_rb_gap, g_rb_n; static volatile float g_rb_lo, g_rb_hi;
+int chk_rumble(float low, float high, uint32_t on_ms, uint32_t gap_ms, uint32_t count){
+  extern int g_opt_rumble; extern volatile int g_rumble_mute;
+  if(!(low>=0&&low<=1&&high>=0&&high<=1) || !on_ms || on_ms>500 || gap_ms>500 || !count || count>4) return CHK_ERR_ARGS;
+  if(g_opt_rumble<=0 || g_rumble_mute) return 2;   /* [Input] rumble = 0: nothing */
+  float s=g_opt_rumble/100.0f;
+  g_rb_lo=low*s; g_rb_hi=high*s; g_rb_on=on_ms; g_rb_gap=gap_ms; g_rb_n=count; __atomic_store_n(&g_rb_t0,plat_ns(),__ATOMIC_RELEASE);
+  return g_pad_rumble==1? CHK_OK : 1; }   /* 1: no pad with motors to play it */
+int companion_rumble(u64 now,float* lo,float* hi,u32* left){   /* backend: the pulse's amplitudes now */
+  u64 t0=__atomic_load_n(&g_rb_t0,__ATOMIC_ACQUIRE); if(!t0) return 0;
+  u64 period=(u64)(g_rb_on+g_rb_gap)*1000000ull, end=period*g_rb_n, d=now-t0;
+  if(d>=end){ return 0; }
+  if(d%period >= (u64)g_rb_on*1000000ull){ *lo=*hi=0; return 1; }
+  *lo=g_rb_lo; *hi=g_rb_hi; *left=(u32)((g_rb_on*1000000ull-d%period)/1000000ull); return 1; }
 void chk_ui_sound(const char* name, int play){ extern void audio_ui_sound(const char*,int); if(g_chk_frame) audio_ui_sound(name,play); }   /* audio.c */
 void chk_audio_allow(uint32_t ms){ if(ms>2000) ms=2000; __atomic_store_n(&g_audio_allow_until,plat_ns()+(u64)ms*1000000ull,__ATOMIC_RELEASE); }
 int companion_audio_allowed(void){ return g_chk_frame && plat_ns()<__atomic_load_n(&g_audio_allow_until,__ATOMIC_ACQUIRE); }            /* main.c, audio.c */

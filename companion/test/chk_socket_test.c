@@ -59,6 +59,8 @@ static uint64_t mm_now = MM; static int reason_in[2], minimap_calls;
 static char last_sound[96]; static int sounds, audio_window;
 void chk_audio_allow(uint32_t ms) { audio_window = (int)ms; }
 static char last_ui[64]; static int ui_plays, ui_loads;
+static int rb_calls, rb_rc; static float rb_lo, rb_hi; static uint32_t rb_on, rb_gap, rb_n;
+int chk_rumble(float lo, float hi, uint32_t on, uint32_t gap, uint32_t n) { rb_calls++; rb_lo = lo; rb_hi = hi; rb_on = on; rb_gap = gap; rb_n = n; return rb_rc; }
 void chk_ui_sound(const char *name, int play) { if (play) { ui_plays++; snprintf(last_ui, sizeof last_ui, "%s", name); } else ui_loads++; }
 static uint64_t cstr_of(const char *s) { uint64_t h = 0xA0000; for (; *s; s++) h = h * 31 + (uint8_t)*s; return 0x100000000ull + (h & 0xFFFFF0); }
 static char strs[16][32]; static int nstrs;
@@ -174,7 +176,7 @@ int main(int argc, char **argv) {
   CHECK(get8(HUD + 0x236) == 0 && reasons(MM) == 0 && minimap_calls == 0, "nothing written, no game call");
   puts("H1 a client connects: hello, the options event, the HUD hidden");
   int c = cl_connect(sock);
-  CHECK(cl_recv(c) && strstr(msg, "\"hello\"") && strstr(msg, "\"options\",\"markers\",\"hud\",\"ui_sound\""), "hello caps has options, markers, hud, ui_sound");
+  CHECK(cl_recv(c) && strstr(msg, "\"hello\"") && strstr(msg, "\"options\",\"markers\",\"hud\",\"ui_sound\",\"haptic\""), "hello caps has options, markers, hud, ui_sound, haptic");
   CHECK(cl_until(c, "\"name\":\"options\"") && strstr(msg, "\"rumble\":true") && strstr(msg, "\"gamma\":2.20") && strstr(msg, "\"gamma_range\":[1.2,3.2,2.2,0.1]"), "options event: rumble true, gamma 2.20, range");
   frames(2);
   CHECK(get8(HUD + 0x236) == 1 && reasons(MM) == 1, "HUD forced-hidden byte 1, one minimap reason");
@@ -265,6 +267,19 @@ int main(int argc, char **argv) {
   CHECK(cl_until(c, "\"id\":64") && strstr(msg, "bad_request"), "open (module-only): bad_request");
   cl_send(c, "{\"type\":\"ui_sound\",\"id\":65,\"name\":\"boom\"}");
   CHECK(cl_until(c, "\"id\":65") && strstr(msg, "bad_request"), "unknown name: bad_request");
+  puts("R1 haptic");
+  cl_send(c, "{\"type\":\"haptic\",\"id\":81,\"kind\":\"lock\"}");
+  CHECK(cl_until(c, "\"id\":81") && strstr(msg, "\"played_to\":\"pad\"") && rb_calls == 1 && rb_lo == 0 && fabsf(rb_hi - 0.30f) < 1e-6 && rb_on == 25 && rb_n == 1, "lock: high 0.30, 25 ms, once, to the pad");
+  cl_send(c, "{\"type\":\"haptic\",\"id\":82,\"kind\":\"refuse\"}");
+  CHECK(cl_until(c, "\"id\":82") && fabsf(rb_lo - 0.55f) < 1e-6 && rb_on == 45 && rb_gap == 55 && rb_n == 2, "refuse: low 0.55, 45 ms twice, 55 ms apart");
+  rb_rc = 1; cl_send(c, "{\"type\":\"haptic\",\"id\":83,\"kind\":\"marker\"}");
+  CHECK(cl_until(c, "\"id\":83") && strstr(msg, "\"played_to\":\"none\"") && fabsf(rb_lo - 0.40f) < 1e-6 && rb_on == 50, "marker on a pad without motors: played_to none");
+  rb_rc = 0; put8(INPUT + 0x2209, 0); int rcalls = rb_calls;
+  cl_send(c, "{\"type\":\"haptic\",\"id\":84,\"kind\":\"lock\"}");
+  CHECK(cl_until(c, "\"id\":84") && strstr(msg, "\"played_to\":\"off\"") && rb_calls == rcalls, "the game's Rumble option off: played_to off, no pulse");
+  put8(INPUT + 0x2209, 1);
+  cl_send(c, "{\"type\":\"haptic\",\"id\":85,\"kind\":\"buzz\"}");
+  CHECK(cl_until(c, "\"id\":85") && strstr(msg, "bad_request"), "unknown kind: bad_request");
   puts("O1 options");
   cl_send(c, "{\"type\":\"set_option\",\"id\":51,\"name\":\"gamma\",\"value\":2.47}");
   CHECK(cl_until(c, "\"id\":51") && strstr(msg, "\"value\":2.5") && strstr(msg, "\"saved\":true") && !strcmp(last_key, "GammaValue"), "gamma 2.47: applied 2.5, saved as GammaValue");

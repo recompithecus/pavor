@@ -178,6 +178,13 @@ void chk_audio_allow(uint32_t ms);
    asked when the game is not held, or more than 250 ms before the sound is loaded, is dropped. Any thread. */
 void chk_ui_sound(const char *name, int play);
 
+/* ABI 3 (added with dualpause4): a short rumble pulse of the module's own on the player's controller, on top of the
+   game's rumble, also while the game is held: count pulses of on_ms (at most 500) at low/high motor amplitude 0..1,
+   gap_ms apart (count 1..4), scaled by the runtime's [Input] rumble. Returns CHK_OK when a pad with motors plays it,
+   1 when the pad has none (it is not played), 2 when [Input] rumble is 0, CHK_ERR_ARGS for bad values. Any thread.
+   The module checks the game's own rumble option itself. */
+int chk_rumble(float low, float high, uint32_t on_ms, uint32_t gap_ms, uint32_t count);
+
 #ifdef __cplusplus
 }
 #endif

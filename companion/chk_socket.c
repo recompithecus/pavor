@@ -67,7 +67,8 @@ extern int chk_guest_call(struct chk_call *c) __attribute__((weak));
 extern uint64_t chk_guest_scratch(size_t n) __attribute__((weak));
 extern int chk_overlay_set(const struct chk_overlay *o) __attribute__((weak));
 extern void chk_audio_allow(uint32_t ms) __attribute__((weak));   /* dualpause3: new voices may play during a hold */
-extern void chk_ui_sound(const char *name, int play) __attribute__((weak));   /* dualpause4: the runtime plays a game sound during a hold */
+extern void chk_ui_sound(const char *name, int play) __attribute__((weak));
+extern int chk_rumble(float low, float high, uint32_t on_ms, uint32_t gap_ms, uint32_t count) __attribute__((weak));   /* dualpause4 */   /* dualpause4: the runtime plays a game sound during a hold */
 static int g_can_act;               /* ABI 3 and Metroid Dread 2.1.0: options, markers and the HUD */
 static int g_nclients;              /* atomic: clients connected (the HUD hides while there is one) */
 
@@ -198,7 +199,7 @@ static void send_hello(int i) {
     B_LIT(&b, "{\"name\":"); b_str(&b, m->name);
     b_fmt(&b, ",\"base\":%llu,\"size\":%llu,\"build_id\":", (unsigned long long)m->base, (unsigned long long)m->size); b_hex(&b, m->build_id, 32); B_LIT(&b, "}"); }
   b_fmt(&b, "],\"guest_size\":%llu,\"caps\":[\"read\"%s],\"limits\":{\"max_message\":%u,\"max_ranges\":%u,\"max_read_bytes\":%u,\"max_pending\":%u,\"max_clients\":%u}}",
-        (unsigned long long)r->guest_size, g_can_pause ? (g_can_act ? (chk_audio_allow ? ",\"pause\",\"options\",\"markers\",\"hud\",\"ui_sound\"" : ",\"pause\",\"options\",\"markers\",\"hud\"") : ",\"pause\"") : "", MAX_IN, MAX_RANGES, MAX_READ_BYTES, MAX_PENDING, MAX_CLIENTS);
+        (unsigned long long)r->guest_size, g_can_pause ? (g_can_act ? (chk_audio_allow ? (chk_rumble ? ",\"pause\",\"options\",\"markers\",\"hud\",\"ui_sound\",\"haptic\"" : ",\"pause\",\"options\",\"markers\",\"hud\",\"ui_sound\"") : ",\"pause\",\"options\",\"markers\",\"hud\"") : ",\"pause\"") : "", MAX_IN, MAX_RANGES, MAX_READ_BYTES, MAX_PENDING, MAX_CLIENTS);
   cl_queue(i, &b); free(b.p); }
 static void send_read(Req *q) {
   if (q->kind == K_EVENT) { Buf b = {0}; b_add(&b, q->text, strlen(q->text));
@@ -511,9 +512,26 @@ static void hud_set(int want, int in_frame) {
     glog("hud: restored (HUD %s, minimap %s)", hud ? "shown" : "none", mm_back ? "reason removed" : in_frame ? "none" : "left (not in a frame)");
   } }
 
+/* haptic (dualpause4): short, distinct pulses on the player's controller, also while held; nothing when the game's own
+   Rumble option ([[main+0x1CBA108]]+0x2209, the flag set_option rumble sets) is off. Values (pause-hook-2's choice):
+     lock    high motor 0.30, 25 ms, once              a light tick
+     marker  low 0.40 + high 0.20, 50 ms, once          a firmer knock
+     refuse  low motor 0.55, 45 ms, twice, 55 ms apart  a double buzz
+   Answer played_to: "pad" (a pad with motors plays it), "none" (the pad has no motors: on the Thor until Korri's seat
+   gets force feedback, korri-os/korri#674), "off" (the game's Rumble option or the runtime's [Input] rumble is off). */
+static const char *haptic(const char *kind, int *bad) {
+  static const struct { const char *k; float lo, hi; uint32_t on, gap, n; } H[] = {
+    {"lock", 0.0f, 0.30f, 25, 0, 1}, {"marker", 0.40f, 0.20f, 50, 0, 1}, {"refuse", 0.55f, 0.0f, 45, 55, 2}};
+  for (size_t k = 0; k < sizeof H / sizeof H[0]; k++) if (!strcmp(kind, H[k].k)) {
+    *bad = 0; uint64_t in = rdp(rdp(g_main + D_INPUT)); uint8_t on = 1;
+    if (in && rd8(in + 0x2209, &on) && !on) return "off";
+    int rc = chk_rumble(H[k].lo, H[k].hi, H[k].on, H[k].gap, H[k].n);
+    return rc == CHK_OK ? "pad" : rc == 2 ? "off" : "none"; }
+  *bad = 1; return NULL; }
+
 /* one message from client i */
 static void handle(int i, const char *m, size_t n) {
-  J j = {m, m + n, 0}; char type[32] = "", page[16] = ""; int has_id = 0, has_page = 0; uint64_t id = 0; int has_ranges = 0;
+  J j = {m, m + n, 0}; char type[32] = "", page[16] = "", kind[16] = ""; int has_id = 0, has_page = 0; uint64_t id = 0; int has_ranges = 0;
   Req *q = calloc(1, sizeof *q); if (!q) { send_error(i, 0, 0, "busy", "out of memory"); return; }
   if (!j_ch(&j, '{')) { send_error(i, 0, 0, "bad_json", "a message is one JSON object"); free(q); return; }
   if (!j_ch(&j, '}')) for (;;) {
@@ -521,6 +539,7 @@ static void handle(int i, const char *m, size_t n) {
     if (!strcmp(key, "type")) j_str(&j, type, sizeof type);
     else if (!strcmp(key, "id")) { if (j_u64(&j, &id)) has_id = 1; }
     else if (!strcmp(key, "page")) { j_str(&j, page, sizeof page); has_page = 1; }
+    else if (!strcmp(key, "kind")) j_str(&j, kind, sizeof kind);
     else if (!strcmp(key, "area")) j_str(&j, q->area, sizeof q->area);
     else if (!strcmp(key, "name")) j_str(&j, q->name, sizeof q->name);
     else if (!strcmp(key, "x")) q->has_x = j_num(&j, &q->x);
@@ -560,6 +579,12 @@ static void handle(int i, const char *m, size_t n) {
     q->client = i; q->gen = g_cl[i].gen; q->id = id; q->queued_ns = now_ns(); g_cl[i].pending++;
     pthread_mutex_lock(&g_lock); Req **t = &g_pending; while (*t) t = &(*t)->next; *t = q; pthread_mutex_unlock(&g_lock);
     return; }
+  if (g_can_act && chk_rumble && !strcmp(type, "haptic")) {   /* answered at once, from this thread: no game call */
+    if (!has_id) { send_error(i, 0, 0, "bad_request", "a request needs an integer id"); free(q); return; }
+    int bad; const char *to = haptic(kind, &bad);
+    if (bad) { send_error(i, 1, id, "bad_request", "kind is lock, marker or refuse"); free(q); return; }
+    Buf b = {0}; b_fmt(&b, "{\"type\":\"haptic\",\"id\":%llu,\"ok\":true,\"kind\":", (unsigned long long)id); b_str(&b, kind);
+    b_fmt(&b, ",\"played_to\":\"%s\"}", to); cl_queue(i, &b); free(b.p); free(q); return; }
   if (g_can_act && (!strcmp(type, "place_marker") || !strcmp(type, "remove_marker") || !strcmp(type, "set_option") || !strcmp(type, "ui_sound"))) {
     if (!has_id) { send_error(i, 0, 0, "bad_request", "a request needs an integer id"); free(q); return; }
     const char *bad = NULL;

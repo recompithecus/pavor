@@ -112,6 +112,7 @@ static struct {
 } sdl;
 static SDLGC* g_pad_gc; static u64 g_pad_scan;
 static int (*sdl_rumble)(SDLGC*, u16, u16, u32);
+static int (*sdl_hasrumble)(SDLGC*);   /* SDL_GameControllerHasRumble (SDL 2.0.18+, optional): the pad has motors */
 static SDLGC* g_rumble_pad;   /* the pad rumble last went to: stopped at exit (rumble_stop_all) */
 
 static int (*sdl_gctype)(int);   /* SDL_GameControllerTypeForIndex, SDL 2.0.12+ (optional) */
@@ -128,6 +129,7 @@ static void sdl_load(void){
                    "SDL_GameControllerClose","SDL_GameControllerUpdate","SDL_GameControllerGetButton","SDL_GameControllerGetAxis","SDL_GameControllerName"};
   for(int i=0;i<11;i++){ *f[i]=dlsym(h,n[i]); if(!*f[i]){ memset(&sdl,0,sizeof sdl); return; } }
   *(void**)&sdl_rumble=dlsym(h,"SDL_GameControllerRumble");   /* SDL 2.0.9+; optional */
+  *(void**)&sdl_hasrumble=dlsym(h,"SDL_GameControllerHasRumble");
   *(void**)&sdl_gctype=dlsym(h,"SDL_GameControllerTypeForIndex");
   *(void**)&sdl_gcgettype=dlsym(h,"SDL_GameControllerGetType"); g_sdl_h=h;
   { extern void hd_rumble_selftest(void); hd_rumble_selftest(); }
@@ -209,10 +211,15 @@ static void pad_poll(u64* b, i32* lx, i32* ly, i32* rx, i32* ry){
   if(sdl_rumble){ /* rumble (svc_hid.c hid_rumble_get): on a change, else refreshed every 100 ms; on a Steam Deck
                      Steam Input passes it to the haptics */
     extern void hid_rumble_get(float*,float*); float lo, hi; hid_rumble_get(&lo,&hi);
+    /* a companion module's pulse (chk_rumble, companion.c) on top of the game's rumble, also while the game is held */
+    { extern int companion_rumble(u64,float*,float*,u32*); float plo2=0, phi2=0; u32 left=0;
+      if(companion_rumble(plat_ns(),&plo2,&phi2,&left)){ if(plo2>lo) lo=plo2; if(phi2>hi) hi=phi2; } }
     static u16 plo=1, phi=1; static u64 last; u64 now=plat_ns(); u16 ulo=(u16)(lo*65535.0f), uhi=(u16)(hi*65535.0f);
+    { extern volatile int g_pad_rumble; int has= sdl_hasrumble? sdl_hasrumble(g)!=0 : 1; g_pad_rumble= has? 1 : 0; }
     { extern int hd_rumble_covers(int,const char*);   /* Nintendo pads, DualSense: HD rumble plays it */
       int t= sdl_gcgettype? sdl_gcgettype(g) : 0; if(hd_rumble_covers(t,sdl.Name(g))) return; }
-    if(ulo!=plo || uhi!=phi || ((ulo||uhi) && now-last>100000000ull)){ plo=ulo; phi=uhi; last=now; sdl_rumble(g,ulo,uhi,ulo||uhi? 250 : 0);
+    if(ulo!=plo || uhi!=phi || ((ulo||uhi) && now-last>100000000ull)){ plo=ulo; phi=uhi; last=now;
+      { extern volatile int g_pad_rumble; if(sdl_rumble(g,ulo,uhi,ulo||uhi? 250 : 0)<0 && (ulo||uhi)) g_pad_rumble=0; }   /* -1: no motors (Korri's seat has no force feedback yet) */
       if(!g_rumble_pad){ extern void rumble_stop_all(void); atexit(rumble_stop_all); } g_rumble_pad=g; } }
 }
 /* the pad's motors off when the game closes (normal exit, fatal error, crash): a pad keeps its last rumble (#93) */
