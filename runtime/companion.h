@@ -160,7 +160,7 @@ struct chk_overlay {
   uint32_t dim;                  /* black over the held frame, alpha 0..255 (ABI 2: 89, about 35 %) */
   uint32_t text;                 /* 1: draw the runtime's PAUSE text when there is no image */
   uint32_t w, h;                 /* the image's size in pixels; 0 = no image */
-  const uint8_t *rgba;           /* w*h*4 bytes, straight (not premultiplied) alpha, top row first */
+  const uint8_t *rgba;           /* w*h*4 bytes, straight (not premultiplied) alpha, top row first; drawn from the menu's font atlas */
   float height;                  /* the image's height as a fraction of the window's height; 0 = h * window/1080 */
 };
 /* Sets the overlay's look for every later hold. The first image set stays for the process (a later image is
