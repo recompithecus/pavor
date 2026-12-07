@@ -56,6 +56,8 @@ uint64_t chk_guest_scratch(size_t n) { if (!in_frame) return 0; n = (n + 15) & ~
 static uint32_t reasons(uint64_t m) { uint32_t n; memcpy(&n, at(m + 0xD63D98, 4), 4); return n; }
 static uint32_t ids[16], nids, next_id = 1; static int saves, bbsets; static char last_key[32];
 static uint64_t mm_now = MM; static int reason_in[2], minimap_calls;
+static char last_sound[96]; static int sounds, audio_window;
+void chk_audio_allow(uint32_t ms) { audio_window = (int)ms; }
 static uint64_t cstr_of(const char *s) { uint64_t h = 0xA0000; for (; *s; s++) h = h * 31 + (uint8_t)*s; return 0x100000000ull + (h & 0xFFFFF0); }
 static char strs[16][32]; static int nstrs;
 int chk_guest_call(struct chk_call *c) {
@@ -80,6 +82,9 @@ int chk_guest_call(struct chk_call *c) {
     if (!(c->x[1] & 1) && !reason_in[c->x[0] == MM2]) { n++; reason_in[c->x[0] == MM2] = 1; }
     else if ((c->x[1] & 1) && reason_in[c->x[0] == MM2]) { n--; reason_in[c->x[0] == MM2] = 0; }
     memcpy(at(c->x[0] + 0xD63D98, 4), &n, 4); minimap_calls++; }
+  else if (off == 0x7E6E4 || off == 0x7ED40 || off == 0x7ECD4 || off == 0x1F074) {}
+  else if (off == 0x7E77C) { chk_guest_read(c->x[1], last_sound, 95); }
+  else if (off == 0x1024E28) { sounds++; if (!audio_window) return CHK_ERR_ARGS; }
   else return CHK_ERR_ARGS;
   return CHK_OK; }
 static int ov_dim = -1, ov_w;
@@ -109,6 +114,8 @@ static void guest_make(void) {
   region(0x6100, 8); region(0x6200, 8); put64(MAIN + 0x1CBA0D0, 0x6100); put64(0x6100, 0x6200);
   region(0x6300, 8); region(STRTAB, 0x20); put64(MAIN + 0x1CBA068, 0x6300); put64(0x6300, STRTAB);
   region(SCR, 16384); region(0x80000, 64);
+  region(MAIN + 0x1CBA198, 8); region(0x6400, 8); put64(MAIN + 0x1CBA198, 0x6400); put64(0x6400, 0xC0000);   /* the sound manager */
+  region(MAIN + 0x1CBCF98, 8); put64(MAIN + 0x1CBCF98, 0xC1000);
   mm_make(MM, "s010_cave"); }
 
 /* ---------------------------------------------------------------- driving the module */
@@ -165,7 +172,7 @@ int main(int argc, char **argv) {
   CHECK(get8(HUD + 0x236) == 0 && reasons(MM) == 0 && minimap_calls == 0, "nothing written, no game call");
   puts("H1 a client connects: hello, the options event, the HUD hidden");
   int c = cl_connect(sock);
-  CHECK(cl_recv(c) && strstr(msg, "\"hello\"") && strstr(msg, "\"options\",\"markers\",\"hud\""), "hello caps has options, markers, hud");
+  CHECK(cl_recv(c) && strstr(msg, "\"hello\"") && strstr(msg, "\"options\",\"markers\",\"hud\",\"ui_sound\""), "hello caps has options, markers, hud, ui_sound");
   CHECK(cl_until(c, "\"name\":\"options\"") && strstr(msg, "\"rumble\":true") && strstr(msg, "\"gamma\":2.20") && strstr(msg, "\"gamma_range\":[1.2,3.2,2.2,0.1]"), "options event: rumble true, gamma 2.20, range");
   frames(2);
   CHECK(get8(HUD + 0x236) == 1 && reasons(MM) == 1, "HUD forced-hidden byte 1, one minimap reason");
@@ -196,7 +203,9 @@ int main(int argc, char **argv) {
   puts("T1 + tap: paused on map");
   pad(0x400, 100); g = pad(0, 100); frames(2);
   CHECK(held && cl_until(c, "\"paused\":true") && strstr(msg, "\"page\":\"map\""), "held; paused event page map");
+  CHECK(!strcmp(last_sound, "audiopreset:system/snd/presets/hud/hud_pressstart") && audio_window == 300, "the game's pause-open sound, in a 300 ms audio window");
   pad(0x400, 100); pad(0, 200); CHECK(!held, "resumed by +");
+  frames(2); CHECK(!strcmp(last_sound, "audiopreset:system/snd/presets/hud/hud_returntogame"), "the game's pause-close sound");
   CHECK(cl_until(c, "\"paused\":false") && !strstr(msg, "\"page\""), "paused:false has no page");
   puts("T2 - tap: paused on options");
   g = 0; for (int k = 0; k < 150; k += 16) g |= pad(0x800, 16); pad(0, 100); frames(2);
@@ -236,6 +245,17 @@ int main(int argc, char **argv) {
   cl_send(c, "{\"type\":\"remove_marker\",\"id\":43,\"marker\":3}");
   CHECK(cl_until(c, "\"id\":43") && strstr(msg, "not_found"), "marker 3 again: not_found");
 
+  puts("S1 ui_sound");
+  cl_send(c, "{\"type\":\"ui_sound\",\"id\":61,\"name\":\"cursor\"}");
+  CHECK(cl_until(c, "\"id\":61") && strstr(msg, "\"ok\":true") && !strcmp(last_sound, "audiopreset:system/snd/presets/hud/hud_updown"), "cursor: hud_updown");
+  cl_send(c, "{\"type\":\"ui_sound\",\"id\":62,\"name\":\"page\",\"page\":\"samus\"}");
+  CHECK(cl_until(c, "\"id\":62") && !strcmp(last_sound, "audiopreset:system/snd/presets/hud/hud_enterw_samus"), "page samus: hud_enterw_samus");
+  cl_send(c, "{\"type\":\"ui_sound\",\"id\":63,\"name\":\"marker_remove\"}");
+  CHECK(cl_until(c, "\"id\":63") && !strcmp(last_sound, "audiopreset:system/snd/presets/hud/hud_marker_erase"), "marker_remove: hud_marker_erase");
+  cl_send(c, "{\"type\":\"ui_sound\",\"id\":64,\"name\":\"open\"}");
+  CHECK(cl_until(c, "\"id\":64") && strstr(msg, "bad_request"), "open (module-only): bad_request");
+  cl_send(c, "{\"type\":\"ui_sound\",\"id\":65,\"name\":\"boom\"}");
+  CHECK(cl_until(c, "\"id\":65") && strstr(msg, "bad_request"), "unknown name: bad_request");
   puts("O1 options");
   cl_send(c, "{\"type\":\"set_option\",\"id\":51,\"name\":\"gamma\",\"value\":2.47}");
   CHECK(cl_until(c, "\"id\":51") && strstr(msg, "\"value\":2.5") && strstr(msg, "\"saved\":true") && !strcmp(last_key, "GammaValue"), "gamma 2.47: applied 2.5, saved as GammaValue");

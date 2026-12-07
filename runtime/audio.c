@@ -36,7 +36,7 @@ typedef struct {
   ABuffer q[8];int nq;double position,played_fraction;u64 played;u32 consumed;
   u8 submitted[4],was_playing,format_warned; i16 h1[AC],h2[AC];
   float filter[AC][2][4];
-  float hist[AC][4]; float vol_prev; u8 vol_ok;   /* last 4 source samples before q[0] (resampler taps); volume of the last frame (ramp) */
+  float hist[AC][4]; float vol_prev; u8 vol_ok, hold_ok;   /* hold_ok: started during a companion hold, inside a module's allow window: it plays */   /* last 4 source samples before q[0] (resampler taps); volume of the last frame (ramp) */
 } AVoice;
 typedef struct {u8 valid,used,gprev_ok;u32 count,dest;float volume,matrix[24][24],gprev[24][24];} AMix;
 /* I3DL2 reverb (effect type 5). Dread runs one in place on buffers 6-11 of its 24-buffer submix with a dry gain of
@@ -58,6 +58,7 @@ typedef struct {
   float *samples;u8 sink_inputs[AC];u32 sink_count;u64 ticks;int logged_voice,logged_routes;
   float downmix[4];AEffect effect[AE];u32 effect_count;
   u8 hold_quiet;   /* companion hold: 1 = faded out */
+  float hold_gain; u8 hold_gain_ok;   /* the output gain at the end of the last chunk (companion hold) */
 } ARenderer;
 static void atrace_voice(const char*event,u32 id,AVoice*v,const u8*vi,const u8*wb){
   static int checked;static FILE*f;if(!checked){checked=1;const char*p=getenv("SWR_AUDIO_VOICE_CSV");if(p&&*p){f=fopen(p,"w");if(f)fprintf(f,"ns,event,id,played,consumed,queued,state,rate,format,address,bytes,start,end,loop,eos,context,context_bytes,first16\n");}}
@@ -516,15 +517,20 @@ static float adam_crackle_gain(const u8*vi){
 void audio_render(SvcObj*o,const u32*ih,const u8*input,u64 size,const u8*voices,u32 count,u8*status){
   audio_eos_env();
   if(!o->u[4]){ARenderer*r=calloc(1,sizeof *r);if(!r)return;r->voices=calloc(AV,sizeof(AVoice));r->samples=calloc(AM*24*AF,sizeof(float));if(!r->voices||!r->samples){free(r->voices);free(r->samples);free(r);return;}o->u[4]=(u64)(size_t)r;}
-  /* companion hold (companion.c): the first chunk after the hold fades out over its 5 ms, then the voices stop where
-     they are and silence goes out; the first chunk after the release fades in. No module: g_held stays 0, gain 1 */
+  /* companion hold (companion.c): the first chunk after the hold fades out over its 5 ms, then the voices that were
+     playing stop where they are. A voice that starts during the hold inside a module's allow window (chk_audio_allow:
+     the game's own UI sounds the module asked for) plays at full gain; any other voice that starts then waits like the
+     rest. The output is silent while no allowed voice plays (ramped over a chunk), and the first chunk after the
+     release fades in. No module: g_held stays 0, gain 1 */
   ARenderer*r=(ARenderer*)(size_t)o->u[4];
-  extern int companion_held(void); int quiet=companion_held()!=0; float g0= r->hold_quiet? 0.f : 1.f, g1= quiet? 0.f : 1.f; r->hold_quiet=(u8)quiet;
-  int frozen= g0==0 && g1==0;
+  extern int companion_held(void); extern int companion_audio_allowed(void);
+  int quiet=companion_held()!=0, settled= quiet && r->hold_quiet; r->hold_quiet=(u8)quiet;
+  int allow= quiet && companion_audio_allowed(); u32 ok_active=0;
   aroutes(r,ih,input,size);aroute_trace(r,ih,input,size,voices,count);memset(r->samples,0,AM*24*AF*sizeof(float));u32 active=0;
   for(u32 i=0;i<count;i++){const u8*vi=voices+i*0x170;u32 id=au32(vi)&(AV-1);AVoice*v=&r->voices[id];u8 in_use=vi[9],play=vi[0xA];
     if(vi[8]){atrace_voice("new",id,v,vi,NULL);aclear(v,1);memset(v,0,sizeof *v);}
-    if(!in_use){if(v->nq){atrace_voice("unused",id,v,vi,NULL);aclear(v,1);}v->was_playing=0;}
+    u8 prevplay=v->was_playing;
+    if(!in_use){if(v->nq){atrace_voice("unused",id,v,vi,NULL);aclear(v,1);}v->was_playing=0;v->hold_ok=0;}
     else{
       u32 head=au32(vi+0x40)&3;
       for(u32 x=0;x<4;x++){int slot=(head+x)&3;const u8*wb=vi+0x60+slot*0x38;
@@ -534,7 +540,10 @@ void audio_render(SvcObj*o,const u32*ih,const u8*input,u64 size,const u8*voices,
       for(u8 n=vi[0x159];n&&v->nq;n--){apop(v);v->position=0;}
       if(play==1&&v->was_playing){atrace_voice("stop",id,v,vi,NULL);aclear(v,1);memset(v->filter,0,sizeof v->filter);}
       v->was_playing=play!=1;
-      if(play==0&&v->nq&&o->u[3]==0&&!frozen){active++;u32 rate=au32(vi+0xC);float pitch=af32(vi+0x1C),volume=af32(vi+0x20)*adam_crackle_gain(vi);if(!rate||rate>192000)rate=48000;if(!(pitch>0)||pitch>8)pitch=1;
+      if(!quiet) v->hold_ok=0;
+      else if(play==0&&!prevplay&&allow&&!v->hold_ok){ v->hold_ok=1;
+        static u32 said; if(said<8){ said++; LOG("audio: voice %u started during the companion hold: it plays\n",id); } }
+      if(play==0&&v->nq&&o->u[3]==0&&!(settled&&!v->hold_ok)){active++; if(quiet&&v->hold_ok) ok_active++;u32 rate=au32(vi+0xC);float pitch=af32(vi+0x1C),volume=af32(vi+0x20)*adam_crackle_gain(vi);if(!rate||rate>192000)rate=48000;if(!(pitch>0)||pitch>8)pitch=1;
         double step=(double)rate*pitch/48000.0;u32 mix=au32(vi+0x58);if(mix>=AM)mix=0;u32 nc=r->mix[mix].valid?r->mix[mix].count:2;if(nc>24)nc=24;
         if(!r->logged_voice){r->logged_voice=1;LOG("audio: first voice %u, format %u, %u channels, %u Hz, volume %.3f, mix %u, %u buffers\n",id,vi[0xB],au32(vi+0x18),rate,volume,mix,v->nq);}
         if(!g_lz_ok)alz_init();if(g_lz_lin<0)g_lz_lin=getenv("SWR_AUDIO_LINEAR")!=NULL;
@@ -570,10 +579,11 @@ void audio_render(SvcObj*o,const u32*ih,const u8*input,u64 size,const u8*voices,
     m->gprev_ok=1;}
     if(!progressed)break;}
   aeffects(r,0);
+  float hg0= r->hold_gain_ok? r->hold_gain : 1.f, hg1= !quiet? 1.f : (settled&&ok_active)? 1.f : 0.f; r->hold_gain=hg1; r->hold_gain_ok=1;
   if(o->u[3]==0){i16 pcm[AF*2];extern int g_opt_volume;float final_volume=(r->mix[0].valid?r->mix[0].volume:1)*(float)g_opt_volume*0.01f;   /* [Audio] volume, live */float peak=0;
     {static int checked;static FILE*csv;if(!checked){checked=1;const char*e=getenv("SWR_AUDIO_MIX_CSV");if(e&&*e){csv=fopen(e,"w");if(csv)fprintf(csv,"ns,tick,active,sink_count,input,source,rms,peak\n");}}
       if(csv&&r->ticks%40==0){for(u32 ch=0;ch<r->sink_count;ch++){u32 source=r->sink_inputs[ch];if(source>=24)continue;double sum=0;float peak=0;for(int n=0;n<AF;n++){float value=r->samples[(size_t)source*AF+n]*final_volume;sum+=(double)value*value;if(fabsf(value)>peak)peak=fabsf(value);}fprintf(csv,"%llu,%llu,%u,%u,%u,%u,%.8f,%.8f\n",(unsigned long long)plat_ns(),(unsigned long long)r->ticks,active,r->sink_count,ch,source,sqrt(sum/AF),peak);}fflush(csv);}}
-    for(int n=0;n<AF;n++)for(int ch=0;ch<2;ch++){float sample=astereo_sample(r,n,ch,final_volume);if(!isfinite(sample))sample=0;if(g0!=1||g1!=1)sample*=g0+(g1-g0)*((float)(n+1)/AF);float absolute=fabsf(sample);if(absolute>peak)peak=absolute;if(sample>0.9999695f)sample=0.9999695f;if(sample< -1)sample= -1;pcm[n*2+ch]=(i16)lrintf(sample*32768);}
+    for(int n=0;n<AF;n++)for(int ch=0;ch<2;ch++){float sample=astereo_sample(r,n,ch,final_volume);if(!isfinite(sample))sample=0;if(hg0!=1||hg1!=1)sample*=hg0+(hg1-hg0)*((float)(n+1)/AF);   /* companion hold fade */float absolute=fabsf(sample);if(absolute>peak)peak=absolute;if(sample>0.9999695f)sample=0.9999695f;if(sample< -1)sample= -1;pcm[n*2+ch]=(i16)lrintf(sample*32768);}
     {int sent6=0;
 #if defined(_WIN32) && !defined(__TINYC__)
       if(g_opt_audio_51&&r->sink_count==6){i16 pcm6[AF*6];   /* audio_channels=5.1: the six sink channels as they are */
