@@ -57,6 +57,10 @@
 #define PAIR_LOCK_NS (60ull * 1000000000ull)    /* after PAIR_WRONG_MAX wrong codes, pairing is locked this long */
 #define PAIR_WRONG_MAX 5
 #define AUTH_BAD_MAX 5              /* bad tokens on one TCP connection before it is closed */
+#define AUTH_WAIT_NS (10ull * 1000000000ull)    /* a TCP client that has not authenticated by then is closed */
+#define PAIR_NOTE_MAX 40            /* pair_begin's note, the code's second line */
+#define STRIDED_HINT_COUNT 65000    /* limits.strided_hint_count, not enforced: 100 grid rows, a gather of about 215 us
+                                       median / 255 us p95 cold on aka (Ryzen 5 7600X); the whole grid is 3 reads */
 #define MAX_PAIRS 32                /* tokens in pairs.json */
 #define MAX_CLIENTS 8
 #define MAX_IN (64u << 10)          /* largest client message, bytes of JSON */
@@ -242,7 +246,8 @@ static void send_hello(int i) {
         g_can_pause ? (g_can_act ? (chk_audio_allow ? (chk_rumble ? (g_emmi_hooked ? ",\"pause\",\"options\",\"markers\",\"hud\",\"ui_sound\",\"haptic\",\"emmi_alert\"" : ",\"pause\",\"options\",\"markers\",\"hud\",\"ui_sound\",\"haptic\"") : ",\"pause\",\"options\",\"markers\",\"hud\",\"ui_sound\"") : ",\"pause\",\"options\",\"markers\",\"hud\"") : ",\"pause\"") : "",
         g_tcp_listen >= 0 ? ",\"tcp\"" : "", g_can_note ? ",\"pairing\"" : "", g_can_stride ? ",\"strided\"" : "");
   b_fmt(&b, "\"limits\":{\"max_message\":%u,\"max_ranges\":%u,\"max_read_bytes\":%u,\"max_pending\":%u,\"max_clients\":%u", MAX_IN, MAX_RANGES, MAX_READ_BYTES, MAX_PENDING, MAX_CLIENTS);
-  if (g_can_stride) b_fmt(&b, ",\"max_strided\":%u,\"max_strided_bytes\":%u,\"max_strided_span\":%u,\"max_read_total\":%u", MAX_STRIDED, MAX_STRIDED_BYTES, STRIDED_SPAN, MAX_READ_TOTAL);
+  if (g_can_stride) b_fmt(&b, ",\"max_strided\":%u,\"max_strided_bytes\":%u,\"max_strided_span\":%u,\"max_read_total\":%u,\"strided_hint_count\":%u",
+                          MAX_STRIDED, MAX_STRIDED_BYTES, STRIDED_SPAN, MAX_READ_TOTAL, STRIDED_HINT_COUNT);
   B_LIT(&b, "}}");
   cl_queue(i, &b); free(b.p); }
 static uint64_t xxh64(const uint8_t *p, size_t n, uint64_t seed);
@@ -384,6 +389,7 @@ static struct { int active; char code[7]; char client[40]; uint64_t expires_ns, 
 static struct Pair { char token_id[24]; uint8_t hash[32]; char client[40]; long long created, last_used; } g_pairs[MAX_PAIRS];
 static int g_npairs;
 static uint64_t g_pair_code_ns = PAIR_CODE_NS, g_pair_lock_ns = PAIR_LOCK_NS;   /* CHK_PAIR_CODE_MS, CHK_PAIR_LOCK_MS (tests) */
+static uint64_t g_auth_wait_ns = AUTH_WAIT_NS;   /* CHK_TCP_AUTH_MS (tests) */
 static struct chk_overlay g_ovl;    /* the module's look from chk_socket.ini, without the image: each note call keeps it */
 static void clean_name(char *out, size_t cap, const char *in) {   /* a client's name as shown and stored: printable ASCII */
   size_t k = 0; for (; in && *in && k + 1 < cap && k < 32; in++) if (*in >= 0x20 && *in < 0x7F && *in != '"' && *in != '\\') out[k++] = *in;
@@ -454,12 +460,16 @@ static void client_authed(int i, const char *token_id) {   /* a TCP client is in
   c->authed = 1; snprintf(c->token_id, sizeof c->token_id, "%s", token_id);
   if (!c->counted) { c->counted = 1; __atomic_add_fetch(&g_nclients, 1, __ATOMIC_ACQ_REL); }
   send_connect_events(i); }
-static void pair_begin(int i, uint64_t id, const char *client) {
+/* pair_begin's second line: note (the bridge: "cert " + its fingerprint's first 16 hex digits) when given, else the
+   client's name */
+static void pair_begin(int i, uint64_t id, const char *client, const char *line2) {
   if (pair_locked(i, id)) return;
   uint32_t v; do { if (!random_bytes(&v, sizeof v)) { send_error(i, 1, id, "not_ready", "no random numbers"); return; } } while (v >= 4294000000u);
   snprintf(PR.code, sizeof PR.code, "%06u", v % 1000000u); clean_name(PR.client, sizeof PR.client, client);
   PR.active = 1; PR.expires_ns = now_ns() + g_pair_code_ns;
-  char note[96]; snprintf(note, sizeof note, "Pairing code  %.3s %.3s%s%s", PR.code, PR.code + 3, PR.client[0] ? "\nfor " : "", PR.client);
+  char note[96];
+  if (line2[0]) snprintf(note, sizeof note, "Pairing code  %.3s %.3s\n%s", PR.code, PR.code + 3, line2);
+  else snprintf(note, sizeof note, "Pairing code  %.3s %.3s%s%s", PR.code, PR.code + 3, PR.client[0] ? "\nfor " : "", PR.client);
   overlay_note(note);
   glog("pairing: a code shows for %llu s%s%s (asked by a %s client)", (unsigned long long)(g_pair_code_ns / 1000000000ull), PR.client[0] ? " for " : "", PR.client, g_cl[i].tcp ? "TCP" : "Unix");
   if (getenv("CHK_TEST_PAIR_CODE")) fprintf(stderr, "chk_socket: TEST pairing code %s\n", PR.code);   /* tests only: the code is otherwise only on screen */
@@ -843,7 +853,7 @@ static void j_strided(J *j, Req *q, int *bad_if) {
 /* one message from client i */
 static void handle(int i, const char *m, size_t n) {
   J j = {m, m + n, 0}; char type[32] = "", page[16] = "", kind[16] = ""; int has_id = 0, has_page = 0; uint64_t id = 0; int has_ranges = 0;
-  char code[16] = "", token[64] = "", token_id[24] = "", client[64] = ""; int bad_if = 0;
+  char code[16] = "", token[64] = "", token_id[24] = "", client[64] = "", pnote[64] = ""; int bad_if = 0;
   Req *q = calloc(1, sizeof *q); if (!q) { send_error(i, 0, 0, "busy", "out of memory"); return; }
   if (!j_ch(&j, '{')) { send_error(i, 0, 0, "bad_json", "a message is one JSON object"); free(q); return; }
   if (!j_ch(&j, '}')) for (;;) {
@@ -862,6 +872,7 @@ static void handle(int i, const char *m, size_t n) {
     else if (!strcmp(key, "token")) j_str(&j, token, sizeof token);
     else if (!strcmp(key, "token_id")) j_str(&j, token_id, sizeof token_id);
     else if (!strcmp(key, "client")) j_str(&j, client, sizeof client);
+    else if (!strcmp(key, "note")) j_str(&j, pnote, sizeof pnote);
     else if (!strcmp(key, "strided") && g_can_stride) j_strided(&j, q, &bad_if);
     else if (!strcmp(key, "value")) {
       if (j_lit(&j, "true")) { q->value = 1; q->value_bool = 1; q->has_value = 1; }
@@ -891,7 +902,9 @@ static void handle(int i, const char *m, size_t n) {
     free(q);
     if (!has_id) { send_error(i, 0, 0, "bad_request", "a request needs an integer id"); return; }
     if (admin && g_cl[i].tcp) { send_error(i, 1, id, "unauthorized", "unpair and pairs are for the game machine's own (Unix socket) clients"); return; }
-    if (!strcmp(type, "pair_begin")) pair_begin(i, id, client);
+    if (!strcmp(type, "pair_begin")) {   /* note: printable ASCII, at most 40 characters (a longer one was cut at 63: still too long) */
+      size_t nl = strlen(pnote); int ok = nl <= PAIR_NOTE_MAX; for (size_t k = 0; ok && k < nl; k++) if (pnote[k] < 0x20 || pnote[k] > 0x7E) ok = 0;
+      if (!ok) send_error(i, 1, id, "bad_request", "note is printable ASCII, at most 40 characters"); else pair_begin(i, id, client, pnote); }
     else if (!strcmp(type, "pair")) pair_try(i, id, code, client);
     else if (!strcmp(type, "auth")) { if (!token[0]) send_error(i, 1, id, "bad_request", "auth needs token"); else auth_try(i, id, token); }
     else if (!strcmp(type, "unpair")) { if (!token_id[0]) send_error(i, 1, id, "bad_request", "unpair needs token_id"); else unpair(i, id, token_id); }
@@ -1016,15 +1029,27 @@ static void accept_one(int tcp) {
   if (c->authed) send_connect_events(i);
   cl_flush(i); }
 
+/* TCP clients get g_auth_wait_ns (10 s) from connect to auth or pair; then an error and the close. Returns the poll
+   time-out, ms, until the next one is due (-1: none waits) */
+static int auth_wait_tick(void) {
+  uint64_t t = now_ns(), next = 0;
+  for (int i = 0; i < MAX_CLIENTS; i++) { Client *c = &g_cl[i]; if (c->fd < 0 || !c->tcp || c->authed) continue;
+    uint64_t due = c->since_ns + g_auth_wait_ns;
+    if (t >= due) { char m[96]; snprintf(m, sizeof m, "no auth or pair within %llu s of connecting: closing", (unsigned long long)(g_auth_wait_ns / 1000000000ull));
+      send_error(i, 0, 0, "unauthorized", m); cl_flush(i); cl_drop(i); continue; }
+    if (!next || due < next) next = due; }
+  return next ? (int)((next - t) / 1000000ull) + 1 : -1; }
+
 static void *server(void *u) {
   (void)u;
   for (;;) {
+    int to = pair_tick(), tw = auth_wait_tick(); if (tw >= 0 && (to < 0 || tw < to)) to = tw;   /* before the poll set: it may close clients */
     struct pollfd p[MAX_CLIENTS + 3]; int idx[MAX_CLIENTS + 3], np = 0;
     p[np].fd = g_listen; p[np].events = POLLIN; idx[np++] = -1;
     p[np].fd = g_wake[0]; p[np].events = POLLIN; idx[np++] = -2;
     if (g_tcp_listen >= 0) { p[np].fd = g_tcp_listen; p[np].events = POLLIN; idx[np++] = -3; }
     for (int i = 0; i < MAX_CLIENTS; i++) if (g_cl[i].fd >= 0) { p[np].fd = g_cl[i].fd; p[np].events = POLLIN | (g_cl[i].out_off < g_cl[i].out_n ? POLLOUT : 0); idx[np++] = i; }
-    if (poll(p, (nfds_t)np, pair_tick()) < 0) { if (errno == EINTR) continue; return NULL; }   /* a time-out only while a pairing code shows */
+    if (poll(p, (nfds_t)np, to) < 0) { if (errno == EINTR) continue; return NULL; }   /* a time-out only while a code shows or a TCP client waits */
     for (int k = 0; k < np; k++) {
       if (!p[k].revents) continue;
       if (idx[k] == -1 || idx[k] == -3) accept_one(idx[k] == -3);
@@ -1123,6 +1148,7 @@ int chk_module_load(const struct chk_runtime_info *info) {
   if (!info || info->abi_version < 1 || info->struct_size < sizeof(struct chk_runtime_info)) return 2;
   g_pair_code_ns = env_u64("CHK_PAIR_CODE_MS", PAIR_CODE_NS / 1000000ull, 3600000) * 1000000ull;   /* tests: shorter times */
   g_pair_lock_ns = env_u64("CHK_PAIR_LOCK_MS", PAIR_LOCK_NS / 1000000ull, 3600000) * 1000000ull;
+  g_auth_wait_ns = env_u64("CHK_TCP_AUTH_MS", AUTH_WAIT_NS / 1000000ull, 3600000) * 1000000ull;
   g_ri = info;
   g_can_pause = info->abi_version >= 2 && chk_hold != NULL;
   for (uint32_t k = 0; k < info->module_count; k++)   /* the game guard's offsets are Metroid Dread 2.1.0's */

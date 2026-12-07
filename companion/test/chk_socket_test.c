@@ -104,7 +104,8 @@ static int ov_dim = -1, ov_w; static char ov_note[256]; static pthread_mutex_t o
 int chk_overlay_set(const struct chk_overlay *o) {   /* as an any-screen runtime: it reads note */
   int with_note = o->struct_size >= offsetof(struct chk_overlay, note) + sizeof o->note;
   pthread_mutex_lock(&ov_lk); ov_dim = (int)o->dim; if (o->w) ov_w = (int)o->w;
-  if (with_note) snprintf(ov_note, sizeof ov_note, "%s", o->note ? o->note : ""); pthread_mutex_unlock(&ov_lk);
+  if (with_note) snprintf(ov_note, sizeof ov_note, "%s", o->note ? o->note : "");
+  pthread_mutex_unlock(&ov_lk);
   return with_note ? CHK_OVERLAY_NOTE : CHK_OK; }
 static void note_now(char *out, size_t cap) { pthread_mutex_lock(&ov_lk); snprintf(out, cap, "%s", ov_note); pthread_mutex_unlock(&ov_lk); }
 static int gathers;
@@ -218,7 +219,7 @@ static void any_screen(const char *dir, const char *sock, int c) {
   puts("V1 hello, Unix: proto 0, proto_minor 3, no auth, caps tcp pairing strided");
   int u = cl_connect(sock);
   CHECK(cl_recv(u) && strstr(msg, "\"proto\":0,\"proto_minor\":3,\"auth_required\":false") && strstr(msg, "\"emmi_alert\",\"tcp\",\"pairing\",\"strided\"]")
-        && strstr(msg, "\"max_strided\":8,\"max_strided_bytes\":1048576,\"max_strided_span\":16777216,\"max_read_total\":2097152"), "hello: proto 0, proto_minor 3, auth_required false, caps end tcp, pairing, strided; strided limits");
+        && strstr(msg, "\"max_strided\":8,\"max_strided_bytes\":1048576,\"max_strided_span\":16777216,\"max_read_total\":2097152,\"strided_hint_count\":65000}"), "hello: proto 0, proto_minor 3, auth_required false, caps end tcp, pairing, strided; strided limits and strided_hint_count 65000");
   CHECK(cl_until(u, "\"cause\":\"connect\""), "a Unix client gets the connect events at once");
 
   puts("A1 TCP before auth: hello with auth_required, no events, only auth and pairing");
@@ -317,6 +318,25 @@ static void any_screen(const char *dir, const char *sock, int c) {
   cl_send(u, "{\"type\":\"pair\",\"id\":380,\"code\":\"12a456\"}"); CHECK(cl_until(u, "\"id\":380") && strstr(msg, "bad_request"), "pair with a code that is not 6 digits: bad_request");
   cl_send(u, "{\"type\":\"auth\",\"id\":381}"); CHECK(cl_until(u, "\"id\":381") && strstr(msg, "bad_request"), "auth without token: bad_request");
   cl_send(u, "{\"type\":\"pair_begin\"}"); CHECK(cl_until(u, "bad_request"), "pair_begin without id: bad_request");
+  puts("N1 pair_begin's note: the code's second line");
+  cl_send(u, "{\"type\":\"pair_begin\",\"id\":385,\"note\":\"cert 0123456789abcdef0123456789abcdef01234\"}");
+  CHECK(cl_until(u, "\"id\":385") && strstr(msg, "bad_request"), "a note of 41 characters: bad_request");
+  cl_send(u, "{\"type\":\"pair_begin\",\"id\":386,\"note\":\"cert caf\xc3\xa9\"}");
+  CHECK(cl_until(u, "\"id\":386") && strstr(msg, "bad_request"), "a note that is not ASCII: bad_request");
+  cl_send(u, "{\"type\":\"pair_begin\",\"id\":387,\"client\":\"phone\",\"note\":\"cert 0123456789abcdef\"}");
+  note_now(n, sizeof n);
+  CHECK(cl_until(u, "\"id\":387") && strstr(msg, "\"ok\":true") && (note_now(n, sizeof n), code_now(code)) && !strcmp(strchr(n, '\n') ? strchr(n, '\n') : "", "\ncert 0123456789abcdef"),
+        "note 'cert 0123456789abcdef': the second line, in place of the client's name");
+  puts("W1 a TCP client without auth or pair is closed after 10 s; an authenticated one stays");
+  int tw = tcp_connect(port); cl_recv(tw); int ta = tcp_connect(port); cl_recv(ta);
+  snprintf(m, sizeof m, "{\"type\":\"pair\",\"id\":388,\"code\":\"%s\"}", code); cl_send(ta, m);
+  CHECK(cl_until(ta, "\"id\":388") && strstr(msg, "\"ok\":true"), "the other paired over TCP (in)");
+  usleep(9000000); CHECK(silent(tw), "after 9 s: still open, nothing sent");
+  usleep(1200000);
+  CHECK(cl_until(tw, "within 10 s") && strstr(msg, "\"code\":\"unauthorized\"") && closed(tw), "after 10 s: error unauthorized, then closed");
+  cl_send(ta, "{\"type\":\"read\",\"id\":389,\"ranges\":[[1073741832,1]]}");
+  CHECK(cl_until(ta, "\"id\":389") && strstr(msg, "\"ok\":true"), "the authenticated TCP client still reads");
+  close(tw); close(ta);
 
   puts("S1 strided: Dread's fog bytes, 195,000 cells 72 apart, against xxHash's reference");
   static uint8_t want[NCELL], got[NCELL + 16]; char hash[24]; for (uint32_t k = 0; k < NCELL; k++) want[k] = (uint8_t)(k * 7 + 3);

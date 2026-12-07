@@ -9,11 +9,13 @@ Schedule, seconds after the first frame answer on the Unix socket (env overrides
 T_READER, T_END):
   0        Unix hello: proto 0, proto_minor 3, auth_required false, caps tcp, pairing, strided; runtime abi 3
   3        TCP 127.0.0.1:47213: hello auth_required true; a read before auth is unauthorized; no events
-  T_PAIR   TCP pair_begin (the corner box shows for 6 s: stills), a wrong code, the right one: a token; auth with it
-           on a new TCP connection, which stays for the rest
+  T_PAIR   TCP pair_begin with note "cert 0123456789abcdef" (the corner box shows for 6 s: stills), a wrong code,
+           the right one: a token; auth with it on a new TCP connection, which stays for the rest
   T_COST   while Samus walks: 10 s of 5 Hz small reads (the baseline), then 30 s of 5 Hz strided reads of the
            minimap grid's fog byte (650 x 300 cells, 72 apart, from grid+0x118+8), each with if_changed = the last
-           hash: frame_cost_ns, unchanged share, bytes
+           hash: frame_cost_ns, unchanged share, bytes; then 15 s of the same grid in chunks of
+           limits.strided_hint_count cells, one read per chunk on consecutive frames. A TCP connection opened at
+           T_COST without auth must be closed after 10 s with error unauthorized
   T_HELD   pause by request: the strided bytes against the same bytes read as plain ranges (14 MB in 1 MiB reads,
            every one in the held frame), twice unchanged; pair_begin while held (the code under PAUSE for 6 s:
            stills), pair over Unix; resume; unpair that token
@@ -25,7 +27,7 @@ import argparse, base64, glob, json, os, re, socket, statistics, struct, subproc
 
 OUT = os.environ.get("OUT", ".")
 T = {k: float(os.environ.get(k, d)) for k, d in
-     (("T_PAIR", "5"), ("T_COST", "50"), ("T_HELD", "95"), ("T_LOCK", "112"), ("T_READER", "116"), ("T_END", "136"))}
+     (("T_PAIR", "5"), ("T_COST", "50"), ("T_HELD", "108"), ("T_LOCK", "125"), ("T_READER", "129"), ("T_END", "149"))}
 PORT = int(os.environ.get("TCP_PORT", "47213"))
 LOG = open(os.path.join(OUT, "side.jsonl"), "a")
 COLS, ROWS, STRIDE, CELL_BASE = 650, 300, 0x48, 0x118
@@ -175,6 +177,8 @@ def main():
           and all(c in h["caps"] for c in ("read", "pause", "tcp", "pairing", "strided")),
           f"Unix hello: proto {h and h.get('proto')}, proto_minor {h and h.get('proto_minor')}, auth_required {h and h.get('auth_required')}, abi {h and h['runtime']['abi']}, caps {h and h['caps']}, limits {h and h['limits']}")
     main_base = next(m["base"] for m in h["modules"] if m["name"] == "main")
+    hint = h["limits"].get("strided_hint_count")
+    check(hint == 65000, f"limits.strided_hint_count: {hint}")
     while True:   # the game runs once a read answers
         r = u.ask({"type": "read", "ranges": [[main_base + 0x1CBA088, 8]]}, timeout=60, quiet=True)
         if r and r.get("results") and r["results"][0].get("ok"):
@@ -202,7 +206,7 @@ def main():
 
     until("T_PAIR")
     at = stdout_size()
-    a = t.ask({"type": "pair_begin", "client": "aka sidecar"})
+    a = t.ask({"type": "pair_begin", "client": "aka sidecar", "note": "cert 0123456789abcdef"})
     check(a and a.get("ok") and a.get("expires_in") == 120, f"pair_begin over TCP before auth: {a}")
     code = code_from_stdout(at)
     check(code is not None, f"the code (test print): {'found' if code else None}")
@@ -225,6 +229,7 @@ def main():
     check(a and a.get("ok") and any(p.get("token_id") == token_id and p.get("client") == "aka sidecar" for p in a.get("pairs", [])), f"pairs over Unix lists it: {a}")
 
     until("T_COST")
+    idle = Conn(tcp_connect(), "tcp-idle"); idle_t = time.monotonic()
     gr = grid()
     check(gr != 0, f"the minimap grid at {gr:#x}")
     fog = gr + CELL_BASE + 8
@@ -263,6 +268,25 @@ def main():
     check(n >= 100, f"strided reads answered at 5 Hz for 30 s: {n}")
     check(cost and statistics.median(cost) < 1_000_000, f"frame_cost_ns of a strided fog read: median {statistics.median(cost) if cost else None} ns (< 1 ms)")
     check(unchanged > 0, f"unchanged answers: {unchanged} of {n}")
+    ccost, chash, cframes, cst = [], {}, [], time.monotonic()
+    while time.monotonic() - cst < 15:   # the grid in chunks of the hint, one read per chunk (consecutive frames)
+        fr = []
+        for s0 in range(0, NCELL, hint or NCELL):
+            e = {"addr": fog + s0 * STRIDE, "elem": 1, "count": min(hint or NCELL, NCELL - s0), "stride": STRIDE}
+            if s0 in chash:
+                e["if_changed"] = chash[s0]
+            a = t.ask({"type": "read", "strided": [e]}, quiet=True)
+            if a and a.get("strided") and a["strided"][0].get("ok"):
+                ccost.append(a["frame_cost_ns"]); chash[s0] = a["strided"][0]["hash"]; fr.append(a["frame"])
+        cframes.append(fr)
+        time.sleep(0.2)
+    log(f"COST strided fog in chunks of {hint}: n {len(ccost)} median {statistics.median(ccost)/1e3 if ccost else 0:.1f} us p90 {pct(ccost, .9)/1e3:.1f} us "
+        f"p95 {pct(ccost, .95)/1e3:.1f} us max {max(ccost or [0])/1e3:.1f} us; frames per pass e.g. {cframes[:3]}")
+    cj = json.load(open(os.path.join(OUT, "cost.json"))); cj["chunk_ns"] = ccost; cj["chunk_frames"] = cframes
+    json.dump(cj, open(os.path.join(OUT, "cost.json"), "w"))
+    check(len(ccost) >= 150 and pct(ccost, .5) < 1_000_000, f"chunked strided reads: {len(ccost)}, median {pct(ccost, .5)} ns")
+    errs = [e for e in idle.events if e.get("type") == "error"]
+    check(not idle.alive and errs and errs[0].get("code") == "unauthorized", f"a TCP connection without auth, opened {time.monotonic() - idle_t:.0f} s ago: closed ({not idle.alive}), error {errs[:1]}")
 
     until("T_HELD")
     p = u.ask({"type": "pause", "page": "map"})
