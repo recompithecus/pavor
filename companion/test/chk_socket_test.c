@@ -1,13 +1,19 @@
 /* chk_socket without the game (draft 2): stands in for an ABI 3 runtime over a small fake guest, loads the module, and
    checks the triggers, the pages, the HUD hide and restore, markers and options through the module's own socket.
+   Draft 3: TCP on 127.0.0.1 (port CHK_TEST_TCP_PORT, the same as chk_socket.ini's tcp_port), pairing and its lockout,
+   auth gating, strided reads (against xxHash's reference values) and the unchanged skip. run.sh shortens the pairing
+   times with CHK_PAIR_CODE_MS and CHK_PAIR_LOCK_MS.
    Build and run (companion/test/run.sh does both):
      cc -O2 -Wall -rdynamic chk_socket_test.c -ldl -lpthread -o chk_socket_test
      ./chk_socket_test <folder holding chk_socket.so>      (XDG_RUNTIME_DIR unset: the socket goes in that folder)
    The fake guest has Metroid Dread 2.1.0's layout only where the module reads or writes. */
 #define _GNU_SOURCE 1
 #include "../../runtime/companion.h"
+#include <arpa/inet.h>
 #include <dlfcn.h>
 #include <math.h>
+#include <netinet/in.h>
+#include <sys/stat.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -94,8 +100,20 @@ int chk_guest_call(struct chk_call *c) {
   else if (off == 0x1024E28) { sounds++; if (!audio_window) return CHK_ERR_ARGS; }
   else return CHK_ERR_ARGS;
   return CHK_OK; }
-static int ov_dim = -1, ov_w;
-int chk_overlay_set(const struct chk_overlay *o) { ov_dim = (int)o->dim; ov_w = (int)o->w; return CHK_OK; }
+static int ov_dim = -1, ov_w; static char ov_note[256]; static pthread_mutex_t ov_lk = PTHREAD_MUTEX_INITIALIZER;
+int chk_overlay_set(const struct chk_overlay *o) {   /* as an any-screen runtime: it reads note */
+  int with_note = o->struct_size >= offsetof(struct chk_overlay, note) + sizeof o->note;
+  pthread_mutex_lock(&ov_lk); ov_dim = (int)o->dim; if (o->w) ov_w = (int)o->w;
+  if (with_note) snprintf(ov_note, sizeof ov_note, "%s", o->note ? o->note : ""); pthread_mutex_unlock(&ov_lk);
+  return with_note ? CHK_OVERLAY_NOTE : CHK_OK; }
+static void note_now(char *out, size_t cap) { pthread_mutex_lock(&ov_lk); snprintf(out, cap, "%s", ov_note); pthread_mutex_unlock(&ov_lk); }
+static int gathers;
+int chk_guest_gather(uint64_t a, uint32_t elem, uint64_t stride, uint32_t count, void *out) {   /* the whole span mapped, as the runtime */
+  if (!out || elem < 1 || elem > 16 || !count || stride < elem) return CHK_ERR_ARGS;
+  pthread_mutex_lock(&mem_lk); uint8_t *p = at(a, (count - 1) * stride + elem);
+  if (p) for (uint32_t k = 0; k < count; k++) memcpy((uint8_t *)out + (size_t)k * elem, p + (size_t)k * stride, elem);
+  pthread_mutex_unlock(&mem_lk); gathers++;
+  return p ? CHK_OK : CHK_ERR_UNMAPPED; }
 static int held, menu;
 void chk_hold(int on) { held = on; }
 int ov_is_open(void) { return menu; }
@@ -142,7 +160,7 @@ static int cl_connect(const char *path) {
   if (connect(fd, (struct sockaddr *)&a, sizeof a)) { perror("connect"); exit(2); }
   struct timeval tv = {0, 200000}; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); return fd; }
 static void cl_send(int fd, const char *json) { uint32_t L = (uint32_t)strlen(json); (void)!write(fd, &L, 4); (void)!write(fd, json, L); }
-static char msg[65536];
+static char msg[4 << 20];
 static int cl_recv(int fd) {   /* one message into msg, 0 on time-out (frames run meanwhile) */
   uint32_t L; size_t got = 0;
   for (int tries = 0; got < 4 && tries < 10; tries++) { ssize_t r = recv(fd, (char *)&L + got, 4 - got, 0); if (r > 0) got += (size_t)r; else frames(1); }
@@ -153,12 +171,203 @@ static int cl_until(int fd, const char *needle) {   /* messages until one holds 
   for (int k = 0; k < 12; k++) { if (!cl_recv(fd)) { frames(2); continue; } if (strstr(msg, needle)) return 1; }
   return 0; }
 
+/* draft 3: TCP clients, the fields of an answer, base64 */
+static int tcp_connect(int port) {
+  int fd = socket(AF_INET, SOCK_STREAM, 0); struct sockaddr_in a; memset(&a, 0, sizeof a); a.sin_family = AF_INET; a.sin_port = htons((uint16_t)port); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (connect(fd, (struct sockaddr *)&a, sizeof a)) { perror("tcp connect"); exit(2); }
+  struct timeval tv = {0, 200000}; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); return fd; }
+static int jstr(const char *key, char *out, size_t cap) {   /* "key":"value" in msg */
+  char pat[64]; snprintf(pat, sizeof pat, "\"%s\":\"", key); const char *p = strstr(msg, pat); if (!p) { out[0] = 0; return 0; }
+  p += strlen(pat); size_t k = 0; while (*p && *p != '"' && k + 1 < cap) out[k++] = *p++; out[k] = 0; return 1; }
+static size_t b64dec(const char *in, uint8_t *out, size_t cap) {
+  static const char T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; uint32_t v = 0; int bits = 0; size_t n = 0;
+  for (; *in && *in != '"' && *in != '='; in++) { const char *c = strchr(T, *in); if (!c) break; v = v << 6 | (uint32_t)(c - T); bits += 6;
+    if (bits >= 8) { bits -= 8; if (n < cap) out[n] = (uint8_t)(v >> bits); n++; } }
+  return n; }
+static int closed(int fd) {   /* the server closed fd (frames run meanwhile) */
+  char t[4096]; for (int k = 0; k < 15; k++) { ssize_t r = recv(fd, t, sizeof t, 0); if (r == 0) return 1; if (r < 0) frames(2); } return 0; }
+static int silent(int fd) {   /* nothing arrives for about 0.4 s (frames run meanwhile) */
+  uint32_t L; for (int k = 0; k < 2; k++) { if (recv(fd, &L, 4, MSG_PEEK) > 0) return 0; frames(2); } return 1; }
+static int code_now(char *code) {   /* the 6 digits of the pairing note, as the player would read them */
+  char n[256]; note_now(n, sizeof n); const char *p = strstr(n, "Pairing code  "); if (!p) return 0; p += 14;
+  int k = 0; for (; *p && *p != '\n' && k < 6; p++) if (*p >= '0' && *p <= '9') code[k++] = *p; code[k] = 0; return k == 6; }
+static void wrong_of(const char *code, char *out) { snprintf(out, 8, "%06ld", (atol(code) + 1) % 1000000); }
+static int sha256_hex(const char *s, char *out) {   /* coreutils' sha256sum, the reference */
+  char cmd[256]; snprintf(cmd, sizeof cmd, "printf %%s '%s' | sha256sum", s); FILE *p = popen(cmd, "r"); if (!p) return 0;
+  int ok = fscanf(p, "%64s", out) == 1; pclose(p); return ok; }
+
 static int fails;
 #define CHECK(c, what) do { int ok_ = (c); printf("  %s: %s\n", ok_ ? "PASS" : "FAIL", what); fails += !ok_; } while (0)
 static void at_exit_check(void) {   /* registered before the module's own handler, so it runs after it */
   int ok = get8(HUD + 0x236) == 0;
   printf("X1 exit with a client connected\n  %s: the HUD byte is restored at exit (no game call outside a frame)\n", ok ? "PASS" : "FAIL");
   if (!ok) _exit(1); }
+
+/* ---------------------------------------------------------------- draft 3 */
+#define GRID 0x40000000ull      /* Dread's minimap grid: 650 x 300 cells, 0x48 apart; the fog byte at +8 is k*7+3 */
+#define VEC 0x50000000ull       /* xxHash reference inputs */
+#define NCELL 195000u
+static char token1[64], tid1[24];
+static void any_screen(const char *dir, const char *sock, int c) {
+  int port = atoi(getenv("CHK_TEST_TCP_PORT") ? getenv("CHK_TEST_TCP_PORT") : "0"); char code[8], wrong[8], m[512], n[256];
+  { uint8_t *g = region(GRID, (uint64_t)NCELL * 72); memset(g, 0xEE, (size_t)NCELL * 72); for (uint32_t k = 0; k < NCELL; k++) g[(size_t)k * 72 + 8] = (uint8_t)(k * 7 + 3);
+    uint8_t *v = region(VEC, 4096); memcpy(v, "a.b.c.", 6); memcpy(v + 16, "abcdefgh12345", 13); for (int k = 0; k < 45; k++) v[64 + k] = (uint8_t)k;
+    for (int k = 0; k < 48; k++) for (int b = 0; b < 16; b++) v[1024 + k * 32 + b] = (uint8_t)(k * 16 + b); }
+  while (cl_recv(c)) {}
+
+  puts("V1 hello, Unix: proto 0, proto_minor 3, no auth, caps tcp pairing strided");
+  int u = cl_connect(sock);
+  CHECK(cl_recv(u) && strstr(msg, "\"proto\":0,\"proto_minor\":3,\"auth_required\":false") && strstr(msg, "\"emmi_alert\",\"tcp\",\"pairing\",\"strided\"]")
+        && strstr(msg, "\"max_strided\":8,\"max_strided_bytes\":1048576,\"max_strided_span\":16777216,\"max_read_total\":2097152"), "hello: proto 0, proto_minor 3, auth_required false, caps end tcp, pairing, strided; strided limits");
+  CHECK(cl_until(u, "\"cause\":\"connect\""), "a Unix client gets the connect events at once");
+
+  puts("A1 TCP before auth: hello with auth_required, no events, only auth and pairing");
+  int t = tcp_connect(port);
+  CHECK(cl_recv(t) && strstr(msg, "\"type\":\"hello\"") && strstr(msg, "\"auth_required\":true") && strstr(msg, "\"tcp\""), "TCP hello: auth_required true");
+  CHECK(silent(t), "no events before auth (no paused, options, emmi_alert)");
+  cl_send(t, "{\"type\":\"read\",\"id\":301,\"ranges\":[[1073741832,4]]}");
+  CHECK(cl_until(t, "\"id\":301") && strstr(msg, "\"code\":\"unauthorized\""), "read: unauthorized");
+  cl_send(t, "{\"type\":\"pause\",\"id\":302}");
+  CHECK(cl_until(t, "\"id\":302") && strstr(msg, "unauthorized") && !held, "pause: unauthorized, the game not held");
+  cl_send(t, "{\"type\":\"pairs\",\"id\":303}");
+  CHECK(cl_until(t, "\"id\":303") && strstr(msg, "unauthorized"), "pairs: unauthorized");
+  cl_send(t, "{\"type\":\"nonsense\",\"id\":304}");
+  CHECK(cl_until(t, "\"id\":304") && strstr(msg, "unauthorized"), "an unknown type: unauthorized (no caps leak)");
+  for (int k = 0; k < 4; k++) { snprintf(m, sizeof m, "{\"type\":\"auth\",\"id\":%d,\"token\":\"nope%d\"}", 310 + k, k); cl_send(t, m); cl_until(t, "unauthorized"); }
+  CHECK(!closed(t), "four bad tokens: still open");
+  cl_send(t, "{\"type\":\"auth\",\"id\":315,\"token\":\"nope5\"}");
+  CHECK(cl_until(t, "\"id\":315") && strstr(msg, "unauthorized") && closed(t), "the fifth bad token: unauthorized, then closed");
+  close(t);
+
+  puts("P1 pair_begin from TCP before auth: the code in the overlay note");
+  t = tcp_connect(port); cl_recv(t);
+  cl_send(t, "{\"type\":\"pair_begin\",\"id\":320,\"client\":\"Simon\xe2\x80\x99s phone\"}");
+  CHECK(cl_until(t, "\"id\":320") && strstr(msg, "\"ok\":true") && strstr(msg, "\"expires_in\":3"), "pair_begin: ok, expires_in (CHK_PAIR_CODE_MS 3000: 3)");
+  note_now(n, sizeof n);
+  CHECK(code_now(code) && strstr(n, "\nfor Simons phone"), "the note: 'Pairing code  ddd ddd', then the client's name (printable ASCII only)");
+  CHECK(cl_recv(t) == 0 || !strstr(msg, code), "the code is not sent to any client");
+  puts("P2 a wrong code, then the right one: a token, the note cleared, the connection in");
+  wrong_of(code, wrong); snprintf(m, sizeof m, "{\"type\":\"pair\",\"id\":321,\"code\":\"%s\"}", wrong); cl_send(t, m);
+  CHECK(cl_until(t, "\"id\":321") && strstr(msg, "\"code\":\"bad_code\"") && strstr(msg, "1 of 5"), "wrong code: bad_code (1 of 5)");
+  snprintf(m, sizeof m, "{\"type\":\"pair\",\"id\":322,\"code\":\"%.3s %.3s\",\"client\":\"phone\"}", code, code + 3); cl_send(t, m);
+  CHECK(cl_until(t, "\"id\":322") && strstr(msg, "\"ok\":true") && jstr("token", token1, sizeof token1) && jstr("token_id", tid1, sizeof tid1)
+        && strlen(token1) == 43 && strspn(token1, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") == 43 && strlen(tid1) == 16, "right code (spaced as shown): token (43 base64url), token_id (16 hex)");
+  note_now(n, sizeof n); CHECK(n[0] == 0, "the note cleared");
+  CHECK(cl_until(t, "\"cause\":\"connect\""), "now in: the connect events arrive");
+  cl_send(t, "{\"type\":\"read\",\"id\":323,\"ranges\":[[1073741832,1]]}");
+  CHECK(cl_until(t, "\"id\":323") && strstr(msg, "\"results\":[{\"ok\":true,\"data\":\"Aw==\"}]"), "read over TCP: the grid's first fog byte (3)");
+  puts("P3 pairs.json: mode 0600, the token's sha256, never the token");
+  { char path[4200], hex[80] = "", buf[4096] = ""; struct stat st; snprintf(path, sizeof path, "%s/pairs.json", dir);
+    FILE *f = fopen(path, "r"); size_t got = f ? fread(buf, 1, sizeof buf - 1, f) : 0; if (f) fclose(f); buf[got] = 0;
+    CHECK(!stat(path, &st) && (st.st_mode & 0777) == 0600, "pairs.json mode 0600");
+    CHECK(sha256_hex(token1, hex) && strstr(buf, hex) && strstr(buf, tid1) && !strstr(buf, token1) && strstr(buf, "\"client\":\"phone\""), "holds sha256(token) (sha256sum's), the token_id and the client; not the token");
+    snprintf(path, sizeof path, "%s/pairs.json.tmp", dir); CHECK(access(path, F_OK) != 0, "no temporary file left"); }
+
+  puts("A2 auth with the token on a new TCP connection");
+  int t2 = tcp_connect(port); cl_recv(t2);
+  snprintf(m, sizeof m, "{\"type\":\"auth\",\"id\":330,\"token\":\"%s\"}", token1); cl_send(t2, m);
+  CHECK(cl_until(t2, "\"id\":330") && strstr(msg, "\"ok\":true") && strstr(msg, tid1), "auth: ok, the token_id");
+  cl_send(t2, "{\"type\":\"read\",\"id\":331,\"ranges\":[[1073741904,1]],\"strided\":[{\"addr\":1073741832,\"elem\":1,\"count\":3,\"stride\":72}]}");
+  CHECK(cl_until(t2, "\"id\":331") && strstr(msg, "\"data\":\"Cg==\"") && strstr(msg, "\"data\":\"AwoR\""), "read with ranges and strided over TCP: cell 1 byte 10, cells 0..2 bytes 3, 10, 17");
+  snprintf(m, sizeof m, "{\"type\":\"auth\",\"id\":332,\"token\":\"%s\"}", token1); cl_send(u, m);
+  CHECK(cl_until(u, "\"id\":332") && strstr(msg, "\"ok\":true") && strstr(msg, tid1), "auth over Unix checks a token (the bridge's use)");
+  puts("U1 pairs and unpair: Unix only; unpair ends the token's sessions");
+  cl_send(u, "{\"type\":\"pairs\",\"id\":340}");
+  CHECK(cl_until(u, "\"id\":340") && strstr(msg, tid1) && strstr(msg, "\"client\":\"phone\"") && strstr(msg, "\"created\":") && strstr(msg, "\"last_used\":") && !strstr(msg, "sha256"), "pairs: token_id, client, created, last_used; no hash");
+  cl_send(t2, "{\"type\":\"pairs\",\"id\":341}");
+  CHECK(cl_until(t2, "\"id\":341") && strstr(msg, "unauthorized"), "pairs from an authenticated TCP client: unauthorized");
+  snprintf(m, sizeof m, "{\"type\":\"unpair\",\"id\":342,\"token_id\":\"%s\"}", tid1); cl_send(t2, m);
+  CHECK(cl_until(t2, "\"id\":342") && strstr(msg, "unauthorized"), "unpair from TCP: unauthorized");
+  snprintf(m, sizeof m, "{\"type\":\"unpair\",\"id\":343,\"token_id\":\"%s\"}", tid1); cl_send(u, m);
+  CHECK(cl_until(u, "\"id\":343") && strstr(msg, "\"ok\":true"), "unpair from Unix: ok");
+  CHECK(closed(t) && closed(t2), "both TCP sessions of that token closed");
+  close(t); close(t2);
+  cl_send(u, "{\"type\":\"unpair\",\"id\":344,\"token_id\":\"0011223344556677\"}");
+  CHECK(cl_until(u, "\"id\":344") && strstr(msg, "not_found"), "unpair of an unknown token_id: not_found");
+  t = tcp_connect(port); cl_recv(t); snprintf(m, sizeof m, "{\"type\":\"auth\",\"id\":345,\"token\":\"%s\"}", token1); cl_send(t, m);
+  CHECK(cl_until(t, "\"id\":345") && strstr(msg, "unauthorized"), "the revoked token: unauthorized");
+  close(t);
+
+  puts("L1 lockout: five wrong codes void the code and lock pairing");
+  cl_send(u, "{\"type\":\"pair_begin\",\"id\":350,\"client\":\"tablet\"}"); cl_until(u, "\"id\":350"); code_now(code); wrong_of(code, wrong);
+  t = tcp_connect(port); cl_recv(t); int bad = 0;
+  for (int k = 0; k < 4; k++) { snprintf(m, sizeof m, "{\"type\":\"pair\",\"id\":%d,\"code\":\"%s\"}", 351 + k, wrong); cl_send(k & 1 ? t : u, m); bad += cl_until(k & 1 ? t : u, "bad_code"); }
+  cl_send(u, "{\"type\":\"pair_begin\",\"id\":355}"); cl_until(u, "\"id\":355"); code_now(code); wrong_of(code, wrong);
+  snprintf(m, sizeof m, "{\"type\":\"pair\",\"id\":356,\"code\":\"%s\"}", wrong); cl_send(t, m);
+  CHECK(bad == 4 && cl_until(t, "\"id\":356") && strstr(msg, "bad_code") && strstr(msg, "pairing is locked for 2 s"), "four wrong (Unix and TCP), a new pair_begin does not reset the count, the fifth: bad_code, locked");
+  note_now(n, sizeof n); CHECK(n[0] == 0, "the note cleared (the code is void)");
+  snprintf(m, sizeof m, "{\"type\":\"pair\",\"id\":357,\"code\":\"%s\"}", code); cl_send(u, m);
+  CHECK(cl_until(u, "\"id\":357") && strstr(msg, "\"code\":\"locked\""), "the old right code now: locked");
+  cl_send(t, "{\"type\":\"pair_begin\",\"id\":358}");
+  CHECK(cl_until(t, "\"id\":358") && strstr(msg, "\"code\":\"locked\""), "pair_begin while locked: locked");
+  usleep(1700000);   /* CHK_PAIR_LOCK_MS 1500 */
+  cl_send(t, "{\"type\":\"pair_begin\",\"id\":359,\"client\":\"tablet\"}");
+  CHECK(cl_until(t, "\"id\":359") && strstr(msg, "\"ok\":true") && code_now(code), "after the lock: pair_begin works again");
+  snprintf(m, sizeof m, "{\"type\":\"pair\",\"id\":360,\"code\":\"%s\"}", code); cl_send(u, m);
+  CHECK(cl_until(u, "\"id\":360") && strstr(msg, "\"ok\":true") && strstr(msg, "\"token\":"), "pair over Unix (the bridge for a phone): a token");
+  CHECK(silent(t), "the TCP client that asked stays outside (the token went to the Unix client)");
+  close(t);
+  puts("E1 a code expires after its time");
+  cl_send(u, "{\"type\":\"pair_begin\",\"id\":370}"); cl_until(u, "\"id\":370"); code_now(code);
+  usleep(3300000); frames(2); note_now(n, sizeof n);
+  CHECK(n[0] == 0, "the note cleared at the end of its time");
+  snprintf(m, sizeof m, "{\"type\":\"pair\",\"id\":371,\"code\":\"%s\"}", code); cl_send(u, m);
+  CHECK(cl_until(u, "\"id\":371") && strstr(msg, "\"code\":\"expired\""), "its code: expired");
+  puts("B1 bad pairing requests");
+  cl_send(u, "{\"type\":\"pair\",\"id\":380,\"code\":\"12a456\"}"); CHECK(cl_until(u, "\"id\":380") && strstr(msg, "bad_request"), "pair with a code that is not 6 digits: bad_request");
+  cl_send(u, "{\"type\":\"auth\",\"id\":381}"); CHECK(cl_until(u, "\"id\":381") && strstr(msg, "bad_request"), "auth without token: bad_request");
+  cl_send(u, "{\"type\":\"pair_begin\"}"); CHECK(cl_until(u, "bad_request"), "pair_begin without id: bad_request");
+
+  puts("S1 strided: Dread's fog bytes, 195,000 cells 72 apart, against xxHash's reference");
+  static uint8_t want[NCELL], got[NCELL + 16]; char hash[24]; for (uint32_t k = 0; k < NCELL; k++) want[k] = (uint8_t)(k * 7 + 3);
+  int g0 = gathers;
+  cl_send(u, "{\"type\":\"read\",\"id\":400,\"strided\":[{\"addr\":1073741832,\"elem\":1,\"count\":195000,\"stride\":72}]}");
+  CHECK(cl_until(u, "\"id\":400") && strstr(msg, "\"results\":[],\"strided\":[{\"ok\":true,\"hash\":\"b575cf0d1752f180\",\"data\":\"") && gathers == g0 + 1, "no ranges, one entry: ok, hash b575cf0d1752f180 (python-xxhash), one gather");
+  { const char *d = strstr(msg, "\"data\":\""); size_t len = d ? b64dec(d + 8, got, sizeof got) : 0;
+    CHECK(len == NCELL && !memcmp(got, want, NCELL), "the data: every cell's fog byte, in order"); }
+  puts("S2 unchanged skip");
+  cl_send(u, "{\"type\":\"read\",\"id\":401,\"strided\":[{\"addr\":1073741832,\"elem\":1,\"count\":195000,\"stride\":72,\"if_changed\":\"b575cf0d1752f180\"}]}");
+  CHECK(cl_until(u, "\"id\":401") && strstr(msg, "{\"ok\":true,\"hash\":\"b575cf0d1752f180\",\"unchanged\":true}") && !strstr(msg, "\"data\""), "if_changed = the hash: unchanged, no data");
+  pthread_mutex_lock(&mem_lk); at(GRID + 1234 * 72 + 8, 1)[0] ^= 0x40; pthread_mutex_unlock(&mem_lk);
+  cl_send(u, "{\"type\":\"read\",\"id\":402,\"strided\":[{\"addr\":1073741832,\"elem\":1,\"count\":195000,\"stride\":72,\"if_changed\":\"B575CF0D1752F180\"}]}");
+  CHECK(cl_until(u, "\"id\":402") && jstr("hash", hash, sizeof hash) && !strcmp(hash, "c2f6009503bad58f") && strstr(msg, "\"data\""), "one cell changed: data again, hash c2f6009503bad58f (python-xxhash); upper-case if_changed accepted");
+  { const char *d = strstr(msg, "\"data\":\""); size_t len = d ? b64dec(d + 8, got, sizeof got) : 0; want[1234] ^= 0x40;
+    CHECK(len == NCELL && !memcmp(got, want, NCELL), "the data has the change"); }
+  cl_send(u, "{\"type\":\"read\",\"id\":403,\"strided\":[{\"addr\":1073741832,\"elem\":1,\"count\":195000,\"stride\":72,\"if_changed\":\"c2f6009503bad58f\"},{\"addr\":1073741832,\"elem\":1,\"count\":195000,\"stride\":72,\"if_changed\":\"b575cf0d1752f180\"}]}");
+  CHECK(cl_until(u, "\"id\":403") && strstr(msg, "\"strided\":[{\"ok\":true,\"hash\":\"c2f6009503bad58f\",\"unchanged\":true},{\"ok\":true,\"hash\":\"c2f6009503bad58f\",\"data\":"), "two entries: each judged on its own if_changed");
+  puts("S3 the hash's other paths (reference values from python-xxhash) and wider elements");
+  cl_send(u, "{\"type\":\"read\",\"id\":410,\"strided\":[{\"addr\":1342177280,\"elem\":1,\"count\":3,\"stride\":2},{\"addr\":1342177296,\"elem\":1,\"count\":13,\"stride\":1},{\"addr\":1342177344,\"elem\":1,\"count\":45,\"stride\":1},{\"addr\":1342178304,\"elem\":16,\"count\":48,\"stride\":32}]}");
+  CHECK(cl_until(u, "\"id\":410") && strstr(msg, "\"hash\":\"44bc2cf5ad770999\",\"data\":\"YWJj\"") && strstr(msg, "\"hash\":\"09654208655d546e\"") && strstr(msg, "\"hash\":\"10fdd84d6409abdf\"") && strstr(msg, "\"hash\":\"8e03c838c596036f\""),
+        "'abc' gathered 2 apart, 13 bytes, 45 bytes, 48 elements of 16 bytes 32 apart: 44bc2cf5ad770999, 09654208655d546e, 10fdd84d6409abdf, 8e03c838c596036f");
+  cl_send(u, "{\"type\":\"read\",\"id\":411,\"strided\":[{\"addr\":1073741824,\"elem\":16,\"count\":2,\"stride\":72}]}");
+  { char d64[64]; CHECK(cl_until(u, "\"id\":411") && jstr("data", d64, sizeof d64) && b64dec(d64, got, 32) == 32 && got[0] == 0xEE && got[8] == 3 && got[9] == 0xEE && got[24] == 10,
+          "elem 16: each cell's first 16 bytes, its fog byte at +8 (3, then 10)"); }
+  puts("S4 strided limits and errors");
+  static const char *const L[][2] = {
+    {"{\"type\":\"read\",\"id\":420,\"strided\":[{\"addr\":1073741832,\"elem\":0,\"count\":1,\"stride\":1}]}", "bad_request"},
+    {"{\"type\":\"read\",\"id\":421,\"strided\":[{\"addr\":1073741832,\"elem\":17,\"count\":1,\"stride\":17}]}", "bad_request"},
+    {"{\"type\":\"read\",\"id\":422,\"strided\":[{\"addr\":1073741832,\"elem\":4,\"count\":2,\"stride\":2}]}", "bad_request"},
+    {"{\"type\":\"read\",\"id\":423,\"strided\":[{\"addr\":1073741832,\"elem\":1,\"count\":0,\"stride\":72}]}", "bad_request"},
+    {"{\"type\":\"read\",\"id\":424,\"strided\":[{\"addr\":1073741832,\"elem\":1,\"stride\":72}]}", "bad_request"},
+    {"{\"type\":\"read\",\"id\":425,\"strided\":[{\"addr\":1073741832,\"elem\":2,\"count\":600000,\"stride\":2}]}", "too_large"},
+    {"{\"type\":\"read\",\"id\":426,\"strided\":[{\"addr\":1073741832,\"elem\":1,\"count\":300000,\"stride\":72}]}", "too_large"},
+    {"{\"type\":\"read\",\"id\":427,\"strided\":[{\"addr\":1,\"elem\":1,\"count\":1,\"stride\":1},{\"addr\":1,\"elem\":1,\"count\":1,\"stride\":1},{\"addr\":1,\"elem\":1,\"count\":1,\"stride\":1},{\"addr\":1,\"elem\":1,\"count\":1,\"stride\":1},{\"addr\":1,\"elem\":1,\"count\":1,\"stride\":1},{\"addr\":1,\"elem\":1,\"count\":1,\"stride\":1},{\"addr\":1,\"elem\":1,\"count\":1,\"stride\":1},{\"addr\":1,\"elem\":1,\"count\":1,\"stride\":1},{\"addr\":1,\"elem\":1,\"count\":1,\"stride\":1}]}", "too_large"},
+    {"{\"type\":\"read\",\"id\":428,\"ranges\":[[1073741832,1048576]],\"strided\":[{\"addr\":1073741832,\"elem\":16,\"count\":65536,\"stride\":16},{\"addr\":1073741832,\"elem\":1,\"count\":1,\"stride\":1}]}", "too_large"},
+    {"{\"type\":\"read\",\"id\":429,\"strided\":[{\"addr\":1073741832,\"elem\":1,\"count\":1,\"stride\":1,\"if_changed\":\"xyz\"}]}", "bad_request"},
+    {"{\"type\":\"read\",\"id\":430,\"ranges\":[],\"strided\":[]}", "bad_request"}};
+  static const char *const what[] = {"elem 0", "elem 17", "stride below elem", "count 0", "no count", "count * elem over 1 MiB", "span over 16 MiB (300,000 cells 72 apart)",
+    "nine entries", "ranges 1 MiB + strided 1 MiB + 1 byte: over 2 MiB", "if_changed not 16 hex digits", "no ranges and no strided entry"};
+  for (size_t k = 0; k < sizeof L / sizeof L[0]; k++) { char idn[16]; snprintf(idn, sizeof idn, "\"id\":%d", 420 + (int)k); cl_send(u, L[k][0]);
+    snprintf(m, sizeof m, "%s: %s", what[k], L[k][1]); CHECK(cl_until(u, idn) && strstr(msg, L[k][1]), m); }
+  cl_send(u, "{\"type\":\"read\",\"id\":440,\"ranges\":[[1073741832,1]],\"strided\":[{\"addr\":1610612736,\"elem\":1,\"count\":4,\"stride\":8},{\"addr\":1073741832,\"elem\":16,\"count\":65536,\"stride\":16}]}");
+  CHECK(cl_until(u, "\"id\":440") && strstr(msg, "\"results\":[{\"ok\":true,\"data\":\"Aw==\"}],\"strided\":[{\"ok\":false,\"error\":\"unmapped\"},{\"ok\":true,"), "unmapped entry: ok false, unmapped; the range and the other entry (exactly 1 MiB) still answered");
+
+  puts("X2 all places taken: a Unix client takes the place of the oldest TCP client that never authenticated");
+  int tc[8], nt = 0, full = 0;   /* limits.max_clients */
+  for (; nt < 8; nt++) { tc[nt] = tcp_connect(port); if (!cl_recv(tc[nt]) || strstr(msg, "busy")) { full = 1; close(tc[nt]); break; } }
+  int u2 = cl_connect(sock);
+  CHECK(full && cl_recv(u2) && strstr(msg, "\"type\":\"hello\"") && closed(tc[0]), "the Unix client got its hello; the oldest waiting TCP client was closed");
+  close(u2); for (int k = 0; k < nt; k++) close(tc[k]); close(u); frames(5); }
 
 int main(int argc, char **argv) {
   if (argc < 2) return 2;
@@ -305,6 +514,7 @@ int main(int argc, char **argv) {
   puts("O2 the game changes gamma itself: an options event");
   { float g2 = 1.5f; memcpy(at(GAMMAG + 0x24, 4), &g2, 4); }
   CHECK(cl_until(c, "\"gamma\":1.50"), "options event: gamma 1.50");
+  any_screen(argv[1], sock, c);
   frames(3);
   CHECK(get8(HUD + 0x236) == 1, "the HUD hidden (a client is connected) before exit");
   printf("%s\n", fails ? "FAILED" : "all passed so far");
