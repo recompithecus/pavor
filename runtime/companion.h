@@ -162,10 +162,28 @@ struct chk_overlay {
   uint32_t w, h;                 /* the image's size in pixels; 0 = no image */
   const uint8_t *rgba;           /* w*h*4 bytes, straight (not premultiplied) alpha, top row first; drawn from the menu's font atlas */
   float height;                  /* the image's height as a fraction of the window's height; 0 = h * window/1080 */
+  /* ABI 3, added with any-screen (2026-12-07): a short note, drawn from the menu's font atlas (never a texture of its
+     own): while held, centred under PAUSE; otherwise in a box in the window's bottom-right corner, over the game.
+     UTF-8, lines split by '\n', at most CHK_OVERLAY_NOTE_MAX bytes (longer is cut). NULL or "" = no note. Every
+     call sets it, so a call without one clears it. A module uses it for a pairing code */
+  const char *note;
 };
+#define CHK_OVERLAY_NOTE_MAX 160
+#define CHK_OVERLAY_NOTE 1       /* chk_overlay_set's answer when the runtime reads note (any-screen and later) */
 /* Sets the overlay's look for every later hold. The first image set stays for the process (a later image is
-   ignored); dim and text change at any time. Returns CHK_OK, or CHK_ERR_ARGS for a bad size. */
+   ignored); dim, text and note change at any time. Returns CHK_OVERLAY_NOTE when the runtime draws note (a runtime
+   before any-screen ignores the field and returns CHK_OK), or CHK_ERR_ARGS for a bad size. A struct of the size
+   before note (struct_size up to height) is still taken. */
 int chk_overlay_set(const struct chk_overlay *o);
+
+/* ABI 3, added with any-screen (2026-12-07): a strided gather. Copies count elements of elem bytes, the k-th from
+   guest address addr + k * stride, into out back to back (count * elem bytes). Every byte from addr to the last
+   element's end must be guest memory mapped readable, else nothing is copied (CHK_ERR_UNMAPPED). The runtime holds
+   its memory-map lock while it copies, so the range cannot be unmapped meanwhile; it copies with plain loads, which
+   is why it is much faster than chk_guest_read of the span (the minimap grid, 195,000 cells 72 bytes apart: about
+   0.5 ms cold on aka against 2.6 ms). elem 1..16, count >= 1, stride >= elem, the span at most CHK_READ_MAX bytes,
+   else CHK_ERR_ARGS. Any thread; only gathers made inside chk_frame are frame-consistent. */
+int chk_guest_gather(uint64_t addr, uint32_t elem, uint64_t stride, uint32_t count, void *out);
 
 /* ABI 3 (added with dualpause3): during a hold the game's audio stops, except voices that start within ms (at most
    2000) after this call: the module calls it right before it asks the game to play a sound of its own (a UI sound).
