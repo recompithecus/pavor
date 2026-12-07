@@ -66,6 +66,7 @@ extern int chk_guest_write(uint64_t addr, const void *buf, size_t n) __attribute
 extern int chk_guest_call(struct chk_call *c) __attribute__((weak));
 extern uint64_t chk_guest_scratch(size_t n) __attribute__((weak));
 extern int chk_overlay_set(const struct chk_overlay *o) __attribute__((weak));
+extern void chk_audio_allow(uint32_t ms) __attribute__((weak));   /* dualpause3: new voices may play during a hold */
 static int g_can_act;               /* ABI 3 and Metroid Dread 2.1.0: options, markers and the HUD */
 static int g_nclients;              /* atomic: clients connected (the HUD hides while there is one) */
 
@@ -74,7 +75,7 @@ static char g_path[108];
 static int g_listen = -1, g_wake[2] = {-1, -1};
 
 /* ---------------------------------------------------------------- reads waiting for a frame, and done ones */
-enum { K_READ, K_PAUSE, K_RESUME, K_EVENT, K_REPLY, K_MARK_ADD, K_MARK_DEL, K_OPTION };
+enum { K_READ, K_PAUSE, K_RESUME, K_EVENT, K_REPLY, K_MARK_ADD, K_MARK_DEL, K_OPTION, K_SOUND };
 typedef struct Req {
   struct Req *next;
   int kind;                         /* K_*: a read, a pause or resume request, or an event for every client */
@@ -196,7 +197,7 @@ static void send_hello(int i) {
     B_LIT(&b, "{\"name\":"); b_str(&b, m->name);
     b_fmt(&b, ",\"base\":%llu,\"size\":%llu,\"build_id\":", (unsigned long long)m->base, (unsigned long long)m->size); b_hex(&b, m->build_id, 32); B_LIT(&b, "}"); }
   b_fmt(&b, "],\"guest_size\":%llu,\"caps\":[\"read\"%s],\"limits\":{\"max_message\":%u,\"max_ranges\":%u,\"max_read_bytes\":%u,\"max_pending\":%u,\"max_clients\":%u}}",
-        (unsigned long long)r->guest_size, g_can_pause ? (g_can_act ? ",\"pause\",\"options\",\"markers\",\"hud\"" : ",\"pause\"") : "", MAX_IN, MAX_RANGES, MAX_READ_BYTES, MAX_PENDING, MAX_CLIENTS);
+        (unsigned long long)r->guest_size, g_can_pause ? (g_can_act ? (chk_audio_allow ? ",\"pause\",\"options\",\"markers\",\"hud\",\"ui_sound\"" : ",\"pause\",\"options\",\"markers\",\"hud\"") : ",\"pause\"") : "", MAX_IN, MAX_RANGES, MAX_READ_BYTES, MAX_PENDING, MAX_CLIENTS);
   cl_queue(i, &b); free(b.p); }
 static void send_read(Req *q) {
   if (q->kind == K_EVENT) { Buf b = {0}; b_add(&b, q->text, strlen(q->text));
@@ -342,6 +343,48 @@ static const char *persist(const char *key, uint64_t type_fn, const void *value,
   if (!pp || !gcall(F_BBSET, sect, keyp, pp, 0, 0, NULL, NULL) || !gcall(F_SAVEPROFILE, P, 0, 0, 0, 0, NULL, NULL)) return "the game call failed";
   return NULL; }
 
+/* The game's own UI sounds (draft 2, ui_sound). Each name is the preset the game's GUI plays for that action, from
+   its event table system/snd/guisoundevents.bgsnds (composition, event -> audiopreset):
+     open    IngameMenuRoot OnOpened -> hud/hud_pressstart        close  IngameMenuRoot OnClosed -> hud/hud_returntogame
+     page    the page's own OnOpened: map mapmenucomposition -> hud/hud_enterw_maps, log missionmenucomposition ->
+             hud/hud_enterw_log, samus samusmenucomposition -> hud/hud_enterw_samus, options configmenucomposition ->
+             hud/hud_config_enter
+     tab     Mission Log - Events/Tutos OnOpened -> hud/hud_movelr_log
+     cursor  Lists Buttons @GUI::CList OnItemSelected -> hud/hud_updown
+     confirm Lists Buttons OnActivated -> hud/hud_select           back  Main Menu OnCancel -> hud/hud_back
+     marker_place / marker_remove  Custom Markers OnActivated / OnMarkerRemoved -> hud/hud_marker_place / hud_marker_erase
+     option  Rumble tunable button OnRumbleChanged -> hud/hud_select
+   Played as Lua Game.PlayPresetSound does (main+0x108E6E0): the string "audiopreset:system/snd/presets/<name>" in the
+   game's string object (main+0x7E6E4, +0x7E77C; allocator vtable [main+0x1CBCF98]+0x10), its sound id (main+0x1F074),
+   then main+0x1024E28([[main+0x1CBA198]], &id, 0, 0); the string freed (main+0x7ED40, +0x7ECD4). Before the play,
+   chk_audio_allow opens a 300 ms window so the voice plays during a hold. */
+static const char *ui_sound_preset(const char *name, const char *page) {
+  static const char *const T[][2] = {{"tab", "hud/hud_movelr_log"}, {"cursor", "hud/hud_updown"}, {"confirm", "hud/hud_select"},
+    {"back", "hud/hud_back"}, {"marker_place", "hud/hud_marker_place"}, {"marker_remove", "hud/hud_marker_erase"}, {"option", "hud/hud_select"},
+    {"open", "hud/hud_pressstart"}, {"close", "hud/hud_returntogame"}};
+  if (!strcmp(name, "page")) {
+    if (!page || !*page || !strcmp(page, "map")) return "hud/hud_enterw_maps";
+    if (!strcmp(page, "log")) return "hud/hud_enterw_log";
+    if (!strcmp(page, "samus")) return "hud/hud_enterw_samus";
+    if (!strcmp(page, "options")) return "hud/hud_config_enter";
+    return NULL; }
+  for (size_t k = 0; k < sizeof T / sizeof T[0]; k++) if (!strcmp(name, T[k][0]) && strcmp(name, "open") && strcmp(name, "close")) return T[k][1];
+  return NULL; }
+enum { D_SOUND = 0x1CBA198, D_STRALLOC = 0x1CBCF98, F_STR_INIT = 0x7E6E4, F_STR_SET = 0x7E77C, F_STR_FREE1 = 0x7ED40, F_STR_FREE2 = 0x7ECD4,
+       F_SOUND_ID = 0x1F074, F_PLAY_PRESET = 0x1024E28 };
+static int play_preset(const char *preset) {   /* game thread, in a frame */
+  char path[96]; snprintf(path, sizeof path, "audiopreset:system/snd/presets/%s", preset);
+  uint64_t mgr = rdp(rdp(g_main + D_SOUND)), alloc = rdp(g_main + D_STRALLOC);
+  if (!mgr || !alloc) return 0;
+  static const uint8_t zero[0xD0];
+  uint64_t obj = put(zero, sizeof zero), cs = put(path, strlen(path) + 1), id = put(zero, 24), vt = alloc + 0x10, z = 0;
+  if (!obj || !cs || !id || !gcall(F_STR_INIT, obj, obj + 0x30, 0, 0, 0, NULL, NULL)) return 0;
+  chk_guest_write(obj + 0x30, &vt, 8); chk_guest_write(obj + 0xB8, &z, 8); chk_guest_write(obj + 0xC0, &z, 4);
+  int ok = gcall(F_STR_SET, obj, cs, 0, 0, 0, NULL, NULL) && gcall(F_SOUND_ID, id, obj, 0, 0, 0, NULL, NULL);
+  if (ok) { if (chk_audio_allow) chk_audio_allow(300); ok = gcall(F_PLAY_PRESET, mgr, id, 0, 0, 0, NULL, NULL); }
+  gcall(F_STR_FREE1, obj, 0, 0, 0, 0, NULL, NULL); gcall(F_STR_FREE2, obj, 0, 0, 0, 0, NULL, NULL);
+  return ok; }
+
 static void broadcast(Buf *b, Req ***dt) { Req *e = event_req(b); if (e) append(dt, e); }
 static void opt_poll(Req ***dt, int force) {   /* every 30 frames, and after a change: an options event when it moved */
   static unsigned n; int r, g;
@@ -357,6 +400,10 @@ static void reply_error(Req *r, const char *code, const char *msg) {
   B_LIT(&b, ",\"message\":"); b_str(&b, msg); B_LIT(&b, "}"); r->text = b.p; r->kind = K_REPLY; }
 static void act(Req *r) {
   Buf b = {0};
+  if (r->kind == K_SOUND) {
+    if (!play_preset(r->page)) { reply_error(r, "not_ready", "no sound manager, or the game call failed"); return; }
+    b_fmt(&b, "{\"type\":\"ui_sound\",\"id\":%llu,\"ok\":true,\"name\":", (unsigned long long)r->id); b_str(&b, r->name); B_LIT(&b, "}");
+    r->text = b.p; r->kind = K_REPLY; return; }
   if (r->kind == K_MARK_ADD || r->kind == K_MARK_DEL) {
     uint64_t mm = minimap_mgr(), scen = mm && rdp(mm) == g_main + VT_MINIMAP ? rdp(mm + MM_SCENARIO) : 0, np = scen ? rdp(scen + 0x10) : 0; uint32_t count; char live[32] = "";
     if (!mm || !np || chk_guest_read(np, live, sizeof live - 1) != CHK_OK || !rd32(mm + MM_COUNT, &count) || count > 64) { reply_error(r, "not_ready", "no live map (title, loading or no game)"); return; }
@@ -490,7 +537,7 @@ static void handle(int i, const char *m, size_t n) {
     q->client = i; q->gen = g_cl[i].gen; q->id = id; q->queued_ns = now_ns(); g_cl[i].pending++;
     pthread_mutex_lock(&g_lock); Req **t = &g_pending; while (*t) t = &(*t)->next; *t = q; pthread_mutex_unlock(&g_lock);
     return; }
-  if (g_can_act && (!strcmp(type, "place_marker") || !strcmp(type, "remove_marker") || !strcmp(type, "set_option"))) {
+  if (g_can_act && (!strcmp(type, "place_marker") || !strcmp(type, "remove_marker") || !strcmp(type, "set_option") || !strcmp(type, "ui_sound"))) {
     if (!has_id) { send_error(i, 0, 0, "bad_request", "a request needs an integer id"); free(q); return; }
     const char *bad = NULL;
     if (type[0] == 'p') { q->kind = K_MARK_ADD;
@@ -498,6 +545,9 @@ static void handle(int i, const char *m, size_t n) {
       if (!ok) bad = "place_marker needs area: the scenario name, like s010_cave";
       else if (!q->has_x || !q->has_y || q->x < -1e6 || q->x > 1e6 || q->y < -1e6 || q->y > 1e6) bad = "place_marker needs x and y: world units within 1e6";
       else if (q->has_color && q->color > 4) bad = "color is 0..4"; }
+    else if (type[0] == 'u') { q->kind = K_SOUND;
+      if (!ui_sound_preset(q->name, page)) bad = "name is page, tab, cursor, confirm, back, marker_place, marker_remove or option";
+      else q->page = ui_sound_preset(q->name, page); }
     else if (type[0] == 'r') { q->kind = K_MARK_DEL; if (!q->has_marker || q->marker > 0xFFFFFFFFu) bad = "remove_marker needs marker: the marker's id"; }
     else { q->kind = K_OPTION;
       if (!strcmp(q->name, "rumble")) { if (!q->has_value || !q->value_bool) bad = "rumble's value is true or false"; }
@@ -738,7 +788,8 @@ void chk_frame(const struct chk_frame_info *f) {
     b_str(&b, __atomic_load_n(&g_cause, __ATOMIC_ACQUIRE));
     if (f->paused) b_fmt(&b, ",\"page\":\"%s\"", __atomic_load_n(&g_page, __ATOMIC_ACQUIRE));
     B_LIT(&b, "}");
-    Req *e = event_req(&b); if (e) append(&dt, e); }
+    Req *e = event_req(&b); if (e) append(&dt, e);
+    if (g_can_act && chk_audio_allow) play_preset(f->paused ? "hud/hud_pressstart" : "hud/hud_returntogame"); }   /* the game's own pause sounds */
   Req *q = NULL; int wake = g_hold != NULL;
   if (!pthread_mutex_trylock(&g_lock)) { q = g_pending; g_pending = NULL; hand_over(g_hold); g_hold = NULL; pthread_mutex_unlock(&g_lock); }
   else wake = 0;

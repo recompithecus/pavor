@@ -167,6 +167,11 @@ struct chk_overlay {
    ignored); dim and text change at any time. Returns CHK_OK, or CHK_ERR_ARGS for a bad size. */
 int chk_overlay_set(const struct chk_overlay *o);
 
+/* ABI 3 (added with dualpause3): during a hold the game's audio stops, except voices that start within ms (at most
+   2000) after this call: the module calls it right before it asks the game to play a sound of its own (a UI sound).
+   Any thread. Without a hold it has no effect. */
+void chk_audio_allow(uint32_t ms);
+
 #ifdef __cplusplus
 }
 #endif
