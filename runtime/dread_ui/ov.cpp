@@ -347,21 +347,33 @@ extern "C" int companion_overlay_on(void);
 // ABI 3 (chk_overlay_set): the module may set the dim and give an image for PAUSE (say, the word in the game's own
 // font); without one, the ABI 2 look
 extern "C" void companion_overlay_look(unsigned* dim, unsigned* text, unsigned* w, unsigned* h, const unsigned char** px, float* height, unsigned* rev);
-static ImTextureData* g_pause_tex;   // the module's image, made once in this ImGui context (the GPU thread)
+/* The module's image goes into the font atlas as a custom rectangle, so it is drawn from the same texture as the
+   menu's text. On the AYN Thor (freedreno FD740) a separate ImGui user texture drew nothing in the whole overlay
+   pass (2026-12-07: no dim and no image), while the atlas path (round 1's PAUSE text) draws there. Made once per
+   ImGui context on the GPU thread; ImGui keeps the pixels when it repacks the atlas, so the UVs are read again every
+   frame. */
+static ImFontAtlasRectId g_pause_rect = ImFontAtlasRectId_Invalid; static bool g_pause_tried;
 static void draw_pause(float w, float h) {
     ImDrawList* d = ImGui::GetForegroundDrawList();
     unsigned dim, text, iw, ih, rev; const unsigned char* px; float ihf;
     companion_overlay_look(&dim, &text, &iw, &ih, &px, &ihf, &rev);
     d->AddRectFilled(ImVec2(0, 0), ImVec2(w, h), IM_COL32(0, 0, 0, dim));   // ABI 2: 89, about 35 % darker
-    if (px && iw && ih) {
-        if (!g_pause_tex) {
-            g_pause_tex = IM_NEW(ImTextureData)(); g_pause_tex->Create(ImTextureFormat_RGBA32, (int)iw, (int)ih);
-            memcpy(g_pause_tex->GetPixels(), px, (size_t)iw * ih * 4);
-            g_pause_tex->UseColors = true; ImGui::RegisterUserTexture(g_pause_tex);
-        }
+    ImFontAtlas* atlas = ImGui::GetIO().Fonts;
+    if (px && iw && ih && !g_pause_tried) {
+        g_pause_tried = true;   // one attempt: on failure the PAUSE text below
+        ImFontAtlasRect r;
+        if (atlas->TexData && atlas->TexData->Format == ImTextureFormat_RGBA32 && iw <= 2048 && ih <= 1024 &&
+            (g_pause_rect = atlas->AddCustomRect((int)iw, (int)ih, &r)) != ImFontAtlasRectId_Invalid) {
+            atlas->TexPixelsUseColors = true;
+            for (unsigned y = 0; y < ih; y++) memcpy(atlas->TexData->GetPixelsAt(r.x, r.y + (int)y), px + (size_t)y * iw * 4, (size_t)iw * 4);
+            ImFontAtlasTextureBlockQueueUpload(atlas, atlas->TexData, r.x, r.y, r.w, r.h);
+        } else g_pause_rect = ImFontAtlasRectId_Invalid;
+    }
+    ImFontAtlasRect r;
+    if (g_pause_rect != ImFontAtlasRectId_Invalid && atlas->GetCustomRect(g_pause_rect, &r)) {
         float dh = ihf > 0 ? h * ihf : ih * h / 1080.0f, dw = dh * iw / ih;
         ImVec2 p0((w - dw) * 0.5f, (h - dh) * 0.5f);
-        d->AddImage(g_pause_tex->GetTexRef(), p0, ImVec2(p0.x + dw, p0.y + dh));
+        d->AddImage(atlas->TexRef, p0, ImVec2(p0.x + dw, p0.y + dh), r.uv0, r.uv1);
         return;
     }
     if (!text) return;
