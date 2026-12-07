@@ -68,16 +68,20 @@ extern uint64_t chk_guest_scratch(size_t n) __attribute__((weak));
 extern int chk_overlay_set(const struct chk_overlay *o) __attribute__((weak));
 extern void chk_audio_allow(uint32_t ms) __attribute__((weak));   /* dualpause3: new voices may play during a hold */
 extern void chk_ui_sound(const char *name, int play) __attribute__((weak));
-extern int chk_rumble(float low, float high, uint32_t on_ms, uint32_t gap_ms, uint32_t count) __attribute__((weak));   /* dualpause4 */   /* dualpause4: the runtime plays a game sound during a hold */
+extern int chk_rumble(float low, float high, uint32_t on_ms, uint32_t gap_ms, uint32_t count) __attribute__((weak));   /* dualpause4 */
+extern int chk_hook(uint64_t pc, void (*cb)(uint64_t pc, const uint64_t *x, void *ctx), void *ctx) __attribute__((weak));   /* dualpause5 */   /* dualpause4: the runtime plays a game sound during a hold */
 static int g_can_act;               /* ABI 3 and Metroid Dread 2.1.0: options, markers and the HUD */
 static int g_nclients;              /* atomic: clients connected (the HUD hides while there is one) */
+static int g_emmi_hooked;           /* dualpause5: the HUD's E.M.M.I. border handlers are hooked (emmi_alert) */
+enum { F_HUD_ALERT = 0x11E7E8C, F_HUD_DEFAULT = 0x11E7ED8 };
+static uint64_t hud_obj(void);
 
 static const struct chk_runtime_info *g_ri;
 static char g_path[108];
 static int g_listen = -1, g_wake[2] = {-1, -1};
 
 /* ---------------------------------------------------------------- reads waiting for a frame, and done ones */
-enum { K_READ, K_PAUSE, K_RESUME, K_EVENT, K_REPLY, K_MARK_ADD, K_MARK_DEL, K_OPTION, K_SOUND };
+enum { K_READ, K_PAUSE, K_RESUME, K_EVENT, K_REPLY, K_MARK_ADD, K_MARK_DEL, K_OPTION, K_SOUND, K_TEST_EMMI };
 typedef struct Req {
   struct Req *next;
   int kind;                         /* K_*: a read, a pause or resume request, or an event for every client */
@@ -199,7 +203,7 @@ static void send_hello(int i) {
     B_LIT(&b, "{\"name\":"); b_str(&b, m->name);
     b_fmt(&b, ",\"base\":%llu,\"size\":%llu,\"build_id\":", (unsigned long long)m->base, (unsigned long long)m->size); b_hex(&b, m->build_id, 32); B_LIT(&b, "}"); }
   b_fmt(&b, "],\"guest_size\":%llu,\"caps\":[\"read\"%s],\"limits\":{\"max_message\":%u,\"max_ranges\":%u,\"max_read_bytes\":%u,\"max_pending\":%u,\"max_clients\":%u}}",
-        (unsigned long long)r->guest_size, g_can_pause ? (g_can_act ? (chk_audio_allow ? (chk_rumble ? ",\"pause\",\"options\",\"markers\",\"hud\",\"ui_sound\",\"haptic\"" : ",\"pause\",\"options\",\"markers\",\"hud\",\"ui_sound\"") : ",\"pause\",\"options\",\"markers\",\"hud\"") : ",\"pause\"") : "", MAX_IN, MAX_RANGES, MAX_READ_BYTES, MAX_PENDING, MAX_CLIENTS);
+        (unsigned long long)r->guest_size, g_can_pause ? (g_can_act ? (chk_audio_allow ? (chk_rumble ? (g_emmi_hooked ? ",\"pause\",\"options\",\"markers\",\"hud\",\"ui_sound\",\"haptic\",\"emmi_alert\"" : ",\"pause\",\"options\",\"markers\",\"hud\",\"ui_sound\",\"haptic\"") : ",\"pause\",\"options\",\"markers\",\"hud\",\"ui_sound\"") : ",\"pause\",\"options\",\"markers\",\"hud\"") : ",\"pause\"") : "", MAX_IN, MAX_RANGES, MAX_READ_BYTES, MAX_PENDING, MAX_CLIENTS);
   cl_queue(i, &b); free(b.p); }
 static void send_read(Req *q) {
   if (q->kind == K_EVENT) { Buf b = {0}; b_add(&b, q->text, strlen(q->text));
@@ -418,6 +422,10 @@ static void reply_error(Req *r, const char *code, const char *msg) {
   B_LIT(&b, ",\"message\":"); b_str(&b, msg); B_LIT(&b, "}"); r->text = b.p; r->kind = K_REPLY; }
 static void act(Req *r) {
   Buf b = {0};
+  if (r->kind == K_TEST_EMMI) {   /* call the HUD's handler as the signal would: x0 the HUD */
+    uint64_t h = hud_obj(); int ok = h && (strcmp(r->name, "none") ? gcall(F_HUD_ALERT, h, !strcmp(r->name, "chase"), 0, 0, 0, NULL, NULL) : gcall(F_HUD_DEFAULT, h, 0, 0, 0, 0, NULL, NULL));
+    b_fmt(&b, "{\"type\":\"test_emmi\",\"id\":%llu,\"ok\":%s}", (unsigned long long)r->id, ok ? "true" : "false");
+    r->text = b.p; r->kind = K_REPLY; return; }
   if (r->kind == K_SOUND) {
     /* While the game is held its sound system does not run: it queues a play request and plays it at the release
        (aka run r3c), so a pause's cursor sounds would all burst out at the unpause. Until the runtime can mix the
@@ -529,6 +537,23 @@ static const char *haptic(const char *kind, int *bad) {
     return rc == CHK_OK ? "pad" : rc == 2 ? "off" : "none"; }
   *bad = 1; return NULL; }
 
+/* emmi_alert (dualpause5): the minimap's E.M.M.I. border alert, which the hidden minimap can no longer show. The HUD's
+   own handlers of the Game signals Game+0x1F28 (alert, with a bool) and Game+0x1FA8 (back to default) are hooked
+   (chk_hook: they are called through the signal, so through the dispatch table): main+0x11E7E8C(HUD, chase) plays
+   OnMapBorderAlertChase when chase is true, else OnMapBorderAlertSearch; main+0x11E7ED8(HUD) plays OnMapBorderDefault
+   (pause-reader-2's reading of main; the E.M.M.I. AI fires them). The callback only stores the state, on the game's
+   thread; chk_frame sends the event when it changed. */
+enum { EMMI_NONE, EMMI_SEARCH, EMMI_CHASE };
+static int g_emmi, g_emmi_sent = -1;   /* g_emmi atomic */
+static const char *const EMMI_NAME[] = {"none", "search", "chase"};   /* for the log; the event says null, "search", "chase" */
+static void emmi_cb(uint64_t pc, const uint64_t *x, void *ctx) {
+  (void)pc; __atomic_store_n(&g_emmi, ctx ? ((x[1] & 1) ? EMMI_CHASE : EMMI_SEARCH) : EMMI_NONE, __ATOMIC_RELEASE); }
+static int emmi_event(Buf *b) {
+  int e = __atomic_load_n(&g_emmi, __ATOMIC_ACQUIRE);
+  if (e == EMMI_NONE) B_LIT(b, "{\"type\":\"event\",\"name\":\"emmi_alert\",\"alert\":null}");
+  else b_fmt(b, "{\"type\":\"event\",\"name\":\"emmi_alert\",\"alert\":\"%s\"}", EMMI_NAME[e]);
+  return 1; }
+
 /* one message from client i */
 static void handle(int i, const char *m, size_t n) {
   J j = {m, m + n, 0}; char type[32] = "", page[16] = "", kind[16] = ""; int has_id = 0, has_page = 0; uint64_t id = 0; int has_ranges = 0;
@@ -579,6 +604,11 @@ static void handle(int i, const char *m, size_t n) {
     q->client = i; q->gen = g_cl[i].gen; q->id = id; q->queued_ns = now_ns(); g_cl[i].pending++;
     pthread_mutex_lock(&g_lock); Req **t = &g_pending; while (*t) t = &(*t)->next; *t = q; pthread_mutex_unlock(&g_lock);
     return; }
+  if (g_emmi_hooked && getenv("CHK_TEST_EMMI") && !strcmp(type, "test_emmi")) {   /* tests only: the game's own HUD handler, through the hook */
+    if (!has_id) { send_error(i, 0, 0, "bad_request", "a request needs an integer id"); free(q); return; }
+    q->kind = K_TEST_EMMI; snprintf(q->name, sizeof q->name, "%s", kind);
+    q->client = i; q->gen = g_cl[i].gen; q->id = id; q->queued_ns = now_ns(); g_cl[i].pending++;
+    pthread_mutex_lock(&g_lock); Req **t = &g_pending; while (*t) t = &(*t)->next; *t = q; pthread_mutex_unlock(&g_lock); return; }
   if (g_can_act && chk_rumble && !strcmp(type, "haptic")) {   /* answered at once, from this thread: no game call */
     if (!has_id) { send_error(i, 0, 0, "bad_request", "a request needs an integer id"); free(q); return; }
     int bad; const char *to = haptic(kind, &bad);
@@ -652,6 +682,7 @@ static void accept_one(void) {
     if (held) b_fmt(&b, ",\"page\":\"%s\"", __atomic_load_n(&g_page, __ATOMIC_ACQUIRE));
     B_LIT(&b, "}"); cl_queue(i, &b); free(b.p); }
   if (g_can_act) { Buf b = {0}; if (options_event(&b)) cl_queue(i, &b); free(b.p); }   /* draft 2: the options now */
+  if (g_emmi_hooked) { Buf b = {0}; emmi_event(&b); cl_queue(i, &b); free(b.p); }   /* the E.M.M.I. alert now */
   cl_flush(i); }
 
 static void *server(void *u) {
@@ -754,6 +785,10 @@ int chk_module_load(const struct chk_runtime_info *info) {
     if (dladdr((void *)fail, &dl) && dl.dli_fname && strchr(dl.dli_fname, '/') && strlen(dl.dli_fname) < sizeof md) {
       snprintf(md, sizeof md, "%s", dl.dli_fname); *strrchr(md, '/') = 0; config_load(md); } }
   g_can_act = info->abi_version >= 3 && g_main && chk_guest_write && chk_guest_call && chk_guest_scratch;
+  if (g_can_act && chk_hook) {   /* the E.M.M.I. alert: the HUD's two border handlers */
+    int a = chk_hook(g_main + F_HUD_ALERT, emmi_cb, (void *)1), d = chk_hook(g_main + F_HUD_DEFAULT, emmi_cb, NULL);
+    g_emmi_hooked = a == CHK_OK && d == CHK_OK;
+    glog("emmi_alert: hooks %s (%d, %d)", g_emmi_hooked ? "on" : "off", a, d); }
   g_chord = env_u64("CHK_PAUSE_BUTTONS", g_tap_mode ? (1u << 10) | (g_minus_tap ? 1u << 11 : 0) : 1u << 11, 0xFFFF);   /* + (and -) to tap, - to hold; 0: none (requests only) */
   g_tap_ns = env_u64("CHK_PAUSE_TAP_MS", 350, 5000) * 1000000ull;
   g_chord_ns = env_u64("CHK_PAUSE_HOLD_MS", 500, 10000) * 1000000ull;
@@ -857,6 +892,8 @@ void chk_frame(const struct chk_frame_info *f) {
     if ((r->kind == K_PAUSE) == (f->paused != 0) || r->hold_gen != gen) { r->paused_now = f->paused != 0; append(&dt, r); }
     else append(&wt, r); }
   if (g_can_act) ui_sound_preload();
+  if (g_emmi_hooked) { int e = __atomic_load_n(&g_emmi, __ATOMIC_ACQUIRE);
+    if (e != g_emmi_sent) { g_emmi_sent = e; Buf b = {0}; emmi_event(&b); broadcast(&b, &dt); glog("emmi_alert: %s", EMMI_NAME[e]); } }
   if (g_can_act) { hud_set(g_hide_cfg && __atomic_load_n(&g_nclients, __ATOMIC_ACQUIRE) > 0, 1); opt_poll(&dt, g_opt_force); g_opt_force = 0; }
   uint64_t cost = now_ns() - t0;
   if (reads) {

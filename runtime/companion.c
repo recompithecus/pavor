@@ -219,6 +219,28 @@ int companion_rumble(u64 now,float* lo,float* hi,u32* left){   /* backend: the p
   if(d>=end){ return 0; }
   if(d%period >= (u64)g_rb_on*1000000ull){ *lo=*hi=0; return 1; }
   *lo=g_rb_lo; *hi=g_rb_hi; *left=(u32)((g_rb_on*1000000ull-d%period)/1000000ull); return 1; }
+/* ABI 3 (dualpause5): a module callback before a guest function, for calls that go through the dispatch table
+   (indirect calls: function pointers, virtual calls, signals). The table entry is swapped for a wrapper that calls the
+   callback with x0..x3 and then the original, unchanged. Direct calls from generated code do not pass the table and
+   are not seen. Up to 8 functions; the first firing of each is logged once. */
+typedef void (*ChkHookCb)(uint64_t pc, const uint64_t *x, void *ctx);
+static struct { u64 pc; GuestFn orig; ChkHookCb cb; void* ctx; volatile int fired; } g_hooks[8]; static volatile int g_nhooks;
+static void chk_hook_wrap(CPU* RESTRICT c, u64 e){
+  int n=__atomic_load_n(&g_nhooks,__ATOMIC_ACQUIRE);
+  for(int k=0;k<n;k++) if(g_hooks[k].pc==e){
+    if(!g_hooks[k].fired){ g_hooks[k].fired=1; LOG("companion: hook at %llx fired the first time\n",(unsigned long long)e); }
+    u64 x[4]={c->x[0],c->x[1],c->x[2],c->x[3]}; g_hooks[k].cb(e,x,g_hooks[k].ctx);
+    g_hooks[k].orig(c,e); return; }
+  c->pc=e; swr_interp_entry(c,e); }
+int chk_hook(uint64_t pc, ChkHookCb cb, void* ctx){
+  extern GuestFn* g_disp; extern u64 g_code_lo, g_code_hi;
+  if(!cb || !g_disp || pc<g_code_lo || pc>=g_code_hi || (pc&3)) return CHK_ERR_ARGS;
+  GuestFn* slot=&g_disp[(pc-g_code_lo)/4]; GuestFn orig=*slot;
+  if(!orig || orig==chk_hook_wrap) return CHK_ERR_ARGS;
+  int n=g_nhooks; if(n>=8) return CHK_ERR_STATE;
+  g_hooks[n].pc=pc; g_hooks[n].orig=orig; g_hooks[n].cb=cb; g_hooks[n].ctx=ctx; g_hooks[n].fired=0;
+  __atomic_store_n(&g_nhooks,n+1,__ATOMIC_RELEASE); __atomic_store_n(slot,chk_hook_wrap,__ATOMIC_RELEASE);
+  LOG("companion: hook at %llx installed\n",(unsigned long long)pc); return CHK_OK; }
 void chk_ui_sound(const char* name, int play){ extern void audio_ui_sound(const char*,int); if(g_chk_frame) audio_ui_sound(name,play); }   /* audio.c */
 void chk_audio_allow(uint32_t ms){ if(ms>2000) ms=2000; __atomic_store_n(&g_audio_allow_until,plat_ns()+(u64)ms*1000000ull,__ATOMIC_RELEASE); }
 int companion_audio_allowed(void){ return g_chk_frame && plat_ns()<__atomic_load_n(&g_audio_allow_until,__ATOMIC_ACQUIRE); }            /* main.c, audio.c */

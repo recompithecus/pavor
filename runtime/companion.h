@@ -185,6 +185,13 @@ void chk_ui_sound(const char *name, int play);
    The module checks the game's own rumble option itself. */
 int chk_rumble(float low, float high, uint32_t on_ms, uint32_t gap_ms, uint32_t count);
 
+/* ABI 3 (added with dualpause5): cb(pc, x0..x3, ctx) runs before the guest function at pc each time it is called
+   through the dispatch table (indirect calls: function pointers, virtual calls, signals), on the caller's thread; then
+   the function runs unchanged. Direct calls from generated code are not seen. Keep cb tiny: it is on the game's path.
+   Up to 8 hooks, set at load (chk_module_load) or later. CHK_OK, CHK_ERR_ARGS (no recompiled function at pc),
+   CHK_ERR_STATE (no room). */
+int chk_hook(uint64_t pc, void (*cb)(uint64_t pc, const uint64_t *x, void *ctx), void *ctx);
+
 #ifdef __cplusplus
 }
 #endif

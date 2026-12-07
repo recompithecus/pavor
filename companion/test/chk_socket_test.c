@@ -60,6 +60,9 @@ static char last_sound[96]; static int sounds, audio_window;
 void chk_audio_allow(uint32_t ms) { audio_window = (int)ms; }
 static char last_ui[64]; static int ui_plays, ui_loads;
 static int rb_calls, rb_rc; static float rb_lo, rb_hi; static uint32_t rb_on, rb_gap, rb_n;
+static void (*hk_cb[2])(uint64_t, const uint64_t *, void *); static void *hk_ctx[2]; static uint64_t hk_pc[2]; static int nhk;
+int chk_hook(uint64_t pc, void (*cb)(uint64_t, const uint64_t *, void *), void *ctx) { if (nhk >= 2) return CHK_ERR_STATE; hk_pc[nhk] = pc; hk_cb[nhk] = cb; hk_ctx[nhk] = ctx; nhk++; return CHK_OK; }
+static void fire(uint64_t off, uint64_t x1) { for (int k = 0; k < nhk; k++) if (hk_pc[k] == MAIN + off) { uint64_t x[4] = {0xB0000, x1, 0, 0}; hk_cb[k](hk_pc[k], x, hk_ctx[k]); } }
 int chk_rumble(float lo, float hi, uint32_t on, uint32_t gap, uint32_t n) { rb_calls++; rb_lo = lo; rb_hi = hi; rb_on = on; rb_gap = gap; rb_n = n; return rb_rc; }
 void chk_ui_sound(const char *name, int play) { if (play) { ui_plays++; snprintf(last_ui, sizeof last_ui, "%s", name); } else ui_loads++; }
 static uint64_t cstr_of(const char *s) { uint64_t h = 0xA0000; for (; *s; s++) h = h * 31 + (uint8_t)*s; return 0x100000000ull + (h & 0xFFFFF0); }
@@ -176,7 +179,8 @@ int main(int argc, char **argv) {
   CHECK(get8(HUD + 0x236) == 0 && reasons(MM) == 0 && minimap_calls == 0, "nothing written, no game call");
   puts("H1 a client connects: hello, the options event, the HUD hidden");
   int c = cl_connect(sock);
-  CHECK(cl_recv(c) && strstr(msg, "\"hello\"") && strstr(msg, "\"options\",\"markers\",\"hud\",\"ui_sound\",\"haptic\""), "hello caps has options, markers, hud, ui_sound, haptic");
+  CHECK(cl_recv(c) && strstr(msg, "\"hello\"") && strstr(msg, "\"options\",\"markers\",\"hud\",\"ui_sound\",\"haptic\",\"emmi_alert\""), "hello caps has options, markers, hud, ui_sound, haptic, emmi_alert");
+  CHECK(nhk == 2 && hk_pc[0] == MAIN + 0x11E7E8C && hk_pc[1] == MAIN + 0x11E7ED8, "the two HUD border handlers hooked");
   CHECK(cl_until(c, "\"name\":\"options\"") && strstr(msg, "\"rumble\":true") && strstr(msg, "\"gamma\":2.20") && strstr(msg, "\"gamma_range\":[1.2,3.2,2.2,0.1]"), "options event: rumble true, gamma 2.20, range");
   frames(2);
   CHECK(get8(HUD + 0x236) == 1 && reasons(MM) == 1, "HUD forced-hidden byte 1, one minimap reason");
@@ -267,6 +271,12 @@ int main(int argc, char **argv) {
   CHECK(cl_until(c, "\"id\":64") && strstr(msg, "bad_request"), "open (module-only): bad_request");
   cl_send(c, "{\"type\":\"ui_sound\",\"id\":65,\"name\":\"boom\"}");
   CHECK(cl_until(c, "\"id\":65") && strstr(msg, "bad_request"), "unknown name: bad_request");
+  puts("E1 emmi_alert");
+  fire(0x11E7E8C, 0); CHECK(cl_until(c, "\"emmi_alert\"") && strstr(msg, "\"alert\":\"search\""), "alert(false): search");
+  fire(0x11E7E8C, 1); CHECK(cl_until(c, "\"emmi_alert\"") && strstr(msg, "\"alert\":\"chase\""), "alert(true): chase");
+  fire(0x11E7E8C, 1); fire(0x11E7ED8, 0); CHECK(cl_until(c, "\"emmi_alert\"") && strstr(msg, "\"alert\":null"), "default: none (a repeat of chase sends nothing)");
+  { int c2 = cl_connect(sock); int got = 0; for (int k = 0; k < 6; k++) if (cl_recv(c2) && strstr(msg, "\"emmi_alert\"") && strstr(msg, "\"alert\":null")) got = 1;
+    CHECK(got, "a new client gets the state now"); close(c2); frames(3); }
   puts("R1 haptic");
   cl_send(c, "{\"type\":\"haptic\",\"id\":81,\"kind\":\"lock\"}");
   CHECK(cl_until(c, "\"id\":81") && strstr(msg, "\"played_to\":\"pad\"") && rb_calls == 1 && rb_lo == 0 && fabsf(rb_hi - 0.30f) < 1e-6 && rb_on == 25 && rb_n == 1, "lock: high 0.30, 25 ms, once, to the pad");
