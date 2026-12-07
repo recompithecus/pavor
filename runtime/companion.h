@@ -172,6 +172,12 @@ int chk_overlay_set(const struct chk_overlay *o);
    Any thread. Without a hold it has no effect. */
 void chk_audio_allow(uint32_t ms);
 
+/* ABI 3 (added with dualpause4): one of the game's own sounds, played by the runtime during a hold (the game's sound
+   system waits while held). name: a wave sound of the game's sound archive, e.g. "hud_hud_select_wav"; the runtime
+   loads and decodes it from the game's files on a thread of its own the first time. play = 0 only loads it. A play
+   asked when the game is not held, or more than 250 ms before the sound is loaded, is dropped. Any thread. */
+void chk_ui_sound(const char *name, int play);
+
 #ifdef __cplusplus
 }
 #endif

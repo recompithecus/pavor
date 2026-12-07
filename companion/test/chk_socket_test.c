@@ -58,6 +58,8 @@ static uint32_t ids[16], nids, next_id = 1; static int saves, bbsets; static cha
 static uint64_t mm_now = MM; static int reason_in[2], minimap_calls;
 static char last_sound[96]; static int sounds, audio_window;
 void chk_audio_allow(uint32_t ms) { audio_window = (int)ms; }
+static char last_ui[64]; static int ui_plays, ui_loads;
+void chk_ui_sound(const char *name, int play) { if (play) { ui_plays++; snprintf(last_ui, sizeof last_ui, "%s", name); } else ui_loads++; }
 static uint64_t cstr_of(const char *s) { uint64_t h = 0xA0000; for (; *s; s++) h = h * 31 + (uint8_t)*s; return 0x100000000ull + (h & 0xFFFFF0); }
 static char strs[16][32]; static int nstrs;
 int chk_guest_call(struct chk_call *c) {
@@ -203,12 +205,14 @@ int main(int argc, char **argv) {
   puts("T1 + tap: paused on map");
   pad(0x400, 100); g = pad(0, 100); frames(2);
   CHECK(held && cl_until(c, "\"paused\":true") && strstr(msg, "\"page\":\"map\""), "held; paused event page map");
-  CHECK(sounds == 0, "no play call at the pause (the game would only play it at the release)");
+  CHECK(sounds == 0, "no game play call at the pause (its sound system waits while held)");
+  CHECK(ui_loads == 12, "the twelve UI sounds preloaded once by the runtime");
+  CHECK(ui_plays == 1 && !strcmp(last_ui, "hud_hud_gametomenu_wav"), "the pause-open sound played by the runtime (hud_pressstart's wave)");
   int before = sounds;
   cl_send(c, "{\"type\":\"ui_sound\",\"id\":71,\"name\":\"cursor\"}");
-  CHECK(cl_until(c, "\"id\":71") && strstr(msg, "\"ok\":true") && strstr(msg, "\"played\":false") && sounds == before, "ui_sound while held: ok, played false, no play call");
+  CHECK(cl_until(c, "\"id\":71") && strstr(msg, "\"ok\":true") && strstr(msg, "\"played\":true") && sounds == before && !strcmp(last_ui, "hud_hud_upndown_wav"), "ui_sound cursor while held: the runtime plays hud_updown's wave, no game call");
   cl_send(c, "{\"type\":\"ui_sound\",\"id\":72,\"name\":\"page\",\"page\":\"log\"}");
-  CHECK(cl_until(c, "\"id\":72") && strstr(msg, "\"played\":false") && sounds == before, "a second one while held: dropped too");
+  CHECK(cl_until(c, "\"id\":72") && sounds == before && !strcmp(last_ui, "hud_hud_enterw_log_wav") && ui_plays == 3, "page log while held: hud_enterw_log's wave by the runtime");
   pad(0x400, 100); pad(0, 200); CHECK(!held, "resumed by +");
   frames(2); CHECK(!strcmp(last_sound, "audiopreset:system/snd/presets/hud/hud_returntogame") && sounds == before + 1 && audio_window == 300, "only the game's pause-close sound at the release (no burst)");
   CHECK(cl_until(c, "\"paused\":false") && !strstr(msg, "\"page\""), "paused:false has no page");

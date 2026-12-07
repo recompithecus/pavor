@@ -67,6 +67,7 @@ extern int chk_guest_call(struct chk_call *c) __attribute__((weak));
 extern uint64_t chk_guest_scratch(size_t n) __attribute__((weak));
 extern int chk_overlay_set(const struct chk_overlay *o) __attribute__((weak));
 extern void chk_audio_allow(uint32_t ms) __attribute__((weak));   /* dualpause3: new voices may play during a hold */
+extern void chk_ui_sound(const char *name, int play) __attribute__((weak));   /* dualpause4: the runtime plays a game sound during a hold */
 static int g_can_act;               /* ABI 3 and Metroid Dread 2.1.0: options, markers and the HUD */
 static int g_nclients;              /* atomic: clients connected (the HUD hides while there is one) */
 
@@ -370,6 +371,22 @@ static const char *ui_sound_preset(const char *name, const char *page) {
     return NULL; }
   for (size_t k = 0; k < sizeof T / sizeof T[0]; k++) if (!strcmp(name, T[k][0]) && strcmp(name, "open") && strcmp(name, "close")) return T[k][1];
   return NULL; }
+/* While held, the game's sound system does not run; the runtime plays the same sound itself (chk_ui_sound) from the
+   game's own files. Each preset's wave, read from the preset file (system/snd/presets/<preset>.bapd names one .wav),
+   as the archive's wave sound name (the path with '/' and '.' as '_'). */
+static const char *ui_sound_wave(const char *preset) {
+  static const char *const W[][2] = {{"hud/hud_pressstart", "hud_hud_gametomenu_wav"}, {"hud/hud_returntogame", "hud_hud_backtogame_wav"},
+    {"hud/hud_enterw_maps", "hud_hud_enterw_maps_wav"}, {"hud/hud_enterw_log", "hud_hud_enterw_log_wav"},
+    {"hud/hud_enterw_samus", "hud_hud_enterw_samus_wav"}, {"hud/hud_config_enter", "hud_hud_config_in_wav"},
+    {"hud/hud_movelr_log", "hud_hud_movelr_log_wav"}, {"hud/hud_updown", "hud_hud_upndown_wav"}, {"hud/hud_select", "hud_hud_select_wav"},
+    {"hud/hud_back", "hud_hud_back_wav"}, {"hud/hud_marker_place", "hud_hud_placemarker_wav"}, {"hud/hud_marker_erase", "hud_hud_marker_erase_wav"}};
+  for (size_t k = 0; k < sizeof W / sizeof W[0]; k++) if (!strcmp(preset, W[k][0])) return W[k][1];
+  return NULL; }
+static void ui_sound_preload(void) {   /* once, at the first frame (the RomFS is open by then) */
+  static const char *const P[] = {"hud/hud_pressstart", "hud/hud_returntogame", "hud/hud_enterw_maps", "hud/hud_enterw_log", "hud/hud_enterw_samus",
+    "hud/hud_config_enter", "hud/hud_movelr_log", "hud/hud_updown", "hud/hud_select", "hud/hud_back", "hud/hud_marker_place", "hud/hud_marker_erase"};
+  static int done; if (done || !chk_ui_sound) return; done = 1;
+  for (size_t k = 0; k < sizeof P / sizeof P[0]; k++) chk_ui_sound(ui_sound_wave(P[k]), 0); }
 enum { D_SOUND = 0x1CBA198, D_STRALLOC = 0x1CBCF98, F_STR_INIT = 0x7E6E4, F_STR_SET = 0x7E77C, F_STR_FREE1 = 0x7ED40, F_STR_FREE2 = 0x7ECD4,
        F_SOUND_ID = 0x1F074, F_PLAY_PRESET = 0x1024E28 };
 static int play_preset(const char *preset) {   /* game thread, in a frame */
@@ -404,10 +421,11 @@ static void act(Req *r) {
     /* While the game is held its sound system does not run: it queues a play request and plays it at the release
        (aka run r3c), so a pause's cursor sounds would all burst out at the unpause. Until the runtime can mix the
        game's samples itself during a hold, a request while held is answered and dropped ("played":false). */
-    int held = __atomic_load_n(&g_paused_seen, __ATOMIC_ACQUIRE);
-    if (!held && !play_preset(r->page)) { reply_error(r, "not_ready", "no sound manager, or the game call failed"); return; }
+    int held = __atomic_load_n(&g_paused_seen, __ATOMIC_ACQUIRE), played = 1;
+    if (held) { played = chk_ui_sound != NULL; if (played) chk_ui_sound(ui_sound_wave(r->page), 1); }   /* the runtime plays it */
+    else if (!play_preset(r->page)) { reply_error(r, "not_ready", "no sound manager, or the game call failed"); return; }
     b_fmt(&b, "{\"type\":\"ui_sound\",\"id\":%llu,\"ok\":true,\"name\":", (unsigned long long)r->id); b_str(&b, r->name);
-    b_fmt(&b, ",\"played\":%s}", held ? "false" : "true");
+    b_fmt(&b, ",\"played\":%s}", played ? "true" : "false");
     r->text = b.p; r->kind = K_REPLY; return; }
   if (r->kind == K_MARK_ADD || r->kind == K_MARK_DEL) {
     uint64_t mm = minimap_mgr(), scen = mm && rdp(mm) == g_main + VT_MINIMAP ? rdp(mm + MM_SCENARIO) : 0, np = scen ? rdp(scen + 0x10) : 0; uint32_t count; char live[32] = "";
@@ -796,7 +814,8 @@ void chk_frame(const struct chk_frame_info *f) {
     Req *e = event_req(&b); if (e) append(&dt, e);
     /* the game's own pause-close sound at the release; the open sound would only play at the release too (the game's
        sound system waits while held), so it waits for the runtime's own mixing */
-    if (g_can_act && chk_audio_allow && !f->paused) play_preset("hud/hud_returntogame"); }
+    if (g_can_act && chk_audio_allow && !f->paused) play_preset("hud/hud_returntogame");
+    if (g_can_act && chk_ui_sound && f->paused) chk_ui_sound(ui_sound_wave("hud/hud_pressstart"), 1); }   /* the open sound, by the runtime */
   Req *q = NULL; int wake = g_hold != NULL;
   if (!pthread_mutex_trylock(&g_lock)) { q = g_pending; g_pending = NULL; hand_over(g_hold); g_hold = NULL; pthread_mutex_unlock(&g_lock); }
   else wake = 0;
@@ -812,6 +831,7 @@ void chk_frame(const struct chk_frame_info *f) {
       append(&dt, r); continue; }
     if ((r->kind == K_PAUSE) == (f->paused != 0) || r->hold_gen != gen) { r->paused_now = f->paused != 0; append(&dt, r); }
     else append(&wt, r); }
+  if (g_can_act) ui_sound_preload();
   if (g_can_act) { hud_set(g_hide_cfg && __atomic_load_n(&g_nclients, __ATOMIC_ACQUIRE) > 0, 1); opt_poll(&dt, g_opt_force); g_opt_force = 0; }
   uint64_t cost = now_ns() - t0;
   if (reads) {
