@@ -401,8 +401,13 @@ static void reply_error(Req *r, const char *code, const char *msg) {
 static void act(Req *r) {
   Buf b = {0};
   if (r->kind == K_SOUND) {
-    if (!play_preset(r->page)) { reply_error(r, "not_ready", "no sound manager, or the game call failed"); return; }
-    b_fmt(&b, "{\"type\":\"ui_sound\",\"id\":%llu,\"ok\":true,\"name\":", (unsigned long long)r->id); b_str(&b, r->name); B_LIT(&b, "}");
+    /* While the game is held its sound system does not run: it queues a play request and plays it at the release
+       (aka run r3c), so a pause's cursor sounds would all burst out at the unpause. Until the runtime can mix the
+       game's samples itself during a hold, a request while held is answered and dropped ("played":false). */
+    int held = __atomic_load_n(&g_paused_seen, __ATOMIC_ACQUIRE);
+    if (!held && !play_preset(r->page)) { reply_error(r, "not_ready", "no sound manager, or the game call failed"); return; }
+    b_fmt(&b, "{\"type\":\"ui_sound\",\"id\":%llu,\"ok\":true,\"name\":", (unsigned long long)r->id); b_str(&b, r->name);
+    b_fmt(&b, ",\"played\":%s}", held ? "false" : "true");
     r->text = b.p; r->kind = K_REPLY; return; }
   if (r->kind == K_MARK_ADD || r->kind == K_MARK_DEL) {
     uint64_t mm = minimap_mgr(), scen = mm && rdp(mm) == g_main + VT_MINIMAP ? rdp(mm + MM_SCENARIO) : 0, np = scen ? rdp(scen + 0x10) : 0; uint32_t count; char live[32] = "";
@@ -789,7 +794,9 @@ void chk_frame(const struct chk_frame_info *f) {
     if (f->paused) b_fmt(&b, ",\"page\":\"%s\"", __atomic_load_n(&g_page, __ATOMIC_ACQUIRE));
     B_LIT(&b, "}");
     Req *e = event_req(&b); if (e) append(&dt, e);
-    if (g_can_act && chk_audio_allow) play_preset(f->paused ? "hud/hud_pressstart" : "hud/hud_returntogame"); }   /* the game's own pause sounds */
+    /* the game's own pause-close sound at the release; the open sound would only play at the release too (the game's
+       sound system waits while held), so it waits for the runtime's own mixing */
+    if (g_can_act && chk_audio_allow && !f->paused) play_preset("hud/hud_returntogame"); }
   Req *q = NULL; int wake = g_hold != NULL;
   if (!pthread_mutex_trylock(&g_lock)) { q = g_pending; g_pending = NULL; hand_over(g_hold); g_hold = NULL; pthread_mutex_unlock(&g_lock); }
   else wake = 0;

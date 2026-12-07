@@ -203,9 +203,14 @@ int main(int argc, char **argv) {
   puts("T1 + tap: paused on map");
   pad(0x400, 100); g = pad(0, 100); frames(2);
   CHECK(held && cl_until(c, "\"paused\":true") && strstr(msg, "\"page\":\"map\""), "held; paused event page map");
-  CHECK(!strcmp(last_sound, "audiopreset:system/snd/presets/hud/hud_pressstart") && audio_window == 300, "the game's pause-open sound, in a 300 ms audio window");
+  CHECK(sounds == 0, "no play call at the pause (the game would only play it at the release)");
+  int before = sounds;
+  cl_send(c, "{\"type\":\"ui_sound\",\"id\":71,\"name\":\"cursor\"}");
+  CHECK(cl_until(c, "\"id\":71") && strstr(msg, "\"ok\":true") && strstr(msg, "\"played\":false") && sounds == before, "ui_sound while held: ok, played false, no play call");
+  cl_send(c, "{\"type\":\"ui_sound\",\"id\":72,\"name\":\"page\",\"page\":\"log\"}");
+  CHECK(cl_until(c, "\"id\":72") && strstr(msg, "\"played\":false") && sounds == before, "a second one while held: dropped too");
   pad(0x400, 100); pad(0, 200); CHECK(!held, "resumed by +");
-  frames(2); CHECK(!strcmp(last_sound, "audiopreset:system/snd/presets/hud/hud_returntogame"), "the game's pause-close sound");
+  frames(2); CHECK(!strcmp(last_sound, "audiopreset:system/snd/presets/hud/hud_returntogame") && sounds == before + 1 && audio_window == 300, "only the game's pause-close sound at the release (no burst)");
   CHECK(cl_until(c, "\"paused\":false") && !strstr(msg, "\"page\""), "paused:false has no page");
   puts("T2 - tap: paused on options");
   g = 0; for (int k = 0; k < 150; k += 16) g |= pad(0x800, 16); pad(0, 100); frames(2);
@@ -247,7 +252,7 @@ int main(int argc, char **argv) {
 
   puts("S1 ui_sound");
   cl_send(c, "{\"type\":\"ui_sound\",\"id\":61,\"name\":\"cursor\"}");
-  CHECK(cl_until(c, "\"id\":61") && strstr(msg, "\"ok\":true") && !strcmp(last_sound, "audiopreset:system/snd/presets/hud/hud_updown"), "cursor: hud_updown");
+  CHECK(cl_until(c, "\"id\":61") && strstr(msg, "\"ok\":true") && strstr(msg, "\"played\":true") && !strcmp(last_sound, "audiopreset:system/snd/presets/hud/hud_updown"), "cursor (not held): hud_updown, played");
   cl_send(c, "{\"type\":\"ui_sound\",\"id\":62,\"name\":\"page\",\"page\":\"samus\"}");
   CHECK(cl_until(c, "\"id\":62") && !strcmp(last_sound, "audiopreset:system/snd/presets/hud/hud_enterw_samus"), "page samus: hud_enterw_samus");
   cl_send(c, "{\"type\":\"ui_sound\",\"id\":63,\"name\":\"marker_remove\"}");
