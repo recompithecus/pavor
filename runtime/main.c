@@ -906,17 +906,27 @@ static void pace_update(void){
     if(c30) f=30; }
   g_pace_fps=f; }
 
+/* One guest buffer to the screen: native Vulkan, OpenGL, or the CPU conversion. again = 1 (vi_represent) presents the
+   last CPU conversion instead of converting the buffer again */
+static void vi_present(u64 a, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt, int again){
+  extern int g_gl; extern int g_snxvk_on; extern void snxvk_present(u64,u32,u32,u32,u32,u32,u32);
+  extern void gpu_gl_present_buffer(u64,u32,u32,u32,u32,u32,u32);
+  if(g_snxvk_on){ snxvk_present(a,w,h,pitch,layout,bhl,fmt); return; }
+  if(g_gl){ gpu_gl_present_buffer(a,w,h,pitch,layout,bhl,fmt); return; }
+  pm_lock(&g_flock);
+  if(!again){
+    if(g_fw!=(int)w || g_fh!=(int)h){ free(g_frame); g_frame=malloc((size_t)w*h*4); g_fw=(int)w; g_fh=(int)h; }
+    vi_convert_cpu(a,w,h,pitch,layout,bhl,fmt,g_frame); }
+  if(g_frame) video_present_rgba(g_frame,g_fw,g_fh,g_fw);
+  pm_unlock(&g_flock); }
+
 /* the last presented guest buffer, for vi_represent */
 static struct { u64 a; u32 w, h, pitch, layout, bhl, fmt; } g_last_vi;
 /* companion.c (any-screen): the held frame presented again, with the overlay as it is now, so a note set during a
    hold (a pairing code) shows under PAUSE. Main thread, inside the companion hold only: the game has written nothing
    since that present, so the guest buffer still holds the held picture. No frame count, no pacing, no chk_frame */
 void vi_represent(void){
-  extern int g_gl; u64 a=g_last_vi.a; if(!a) return;
-  extern int g_snxvk_on; extern void snxvk_present(u64,u32,u32,u32,u32,u32,u32);
-  if(g_snxvk_on) snxvk_present(a,g_last_vi.w,g_last_vi.h,g_last_vi.pitch,g_last_vi.layout,g_last_vi.bhl,g_last_vi.fmt);
-  else if(g_gl){ extern void gpu_gl_present_buffer(u64,u32,u32,u32,u32,u32,u32); gpu_gl_present_buffer(a,g_last_vi.w,g_last_vi.h,g_last_vi.pitch,g_last_vi.layout,g_last_vi.bhl,g_last_vi.fmt); }
-  else { pm_lock(&g_flock); if(g_frame) video_present_rgba(g_frame,g_fw,g_fh,g_fw); pm_unlock(&g_flock); } }
+  if(g_last_vi.a) vi_present(g_last_vi.a,g_last_vi.w,g_last_vi.h,g_last_vi.pitch,g_last_vi.layout,g_last_vi.bhl,g_last_vi.fmt,1); }
 
 void vi_show_buffer(u32 nvmap_id, u32 offset, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt){
   pace_update();
@@ -927,15 +937,7 @@ void vi_show_buffer(u32 nvmap_id, u32 offset, u32 w, u32 h, u32 pitch, u32 layou
   u64 a=nvmap_addr_by_id(nvmap_id); if(!a){ WARN("vi: buffer without memory (nvmap %u)\n",nvmap_id); return; }
   a+=offset;
   g_last_vi.a=a; g_last_vi.w=w; g_last_vi.h=h; g_last_vi.pitch=pitch; g_last_vi.layout=layout; g_last_vi.bhl=bhl; g_last_vi.fmt=fmt;
-  { extern int g_snxvk_on; extern void snxvk_present(u64,u32,u32,u32,u32,u32,u32); if(g_snxvk_on) snxvk_present(a,w,h,pitch,layout,bhl,fmt);
-  else if(g_gl){ extern void gpu_gl_present_buffer(u64,u32,u32,u32,u32,u32,u32); gpu_gl_present_buffer(a,w,h,pitch,layout,bhl,fmt); }
-  else {
-    pm_lock(&g_flock);
-    if(g_fw!=(int)w || g_fh!=(int)h){ free(g_frame); g_frame=malloc((size_t)w*h*4); g_fw=(int)w; g_fh=(int)h; }
-    vi_convert_cpu(a,w,h,pitch,layout,bhl,fmt,g_frame);
-    video_present_rgba(g_frame,(int)w,(int)h,(int)w);
-    pm_unlock(&g_flock);
-  } }
+  vi_present(a,w,h,pitch,layout,bhl,fmt,0);
   { static int once; if(!once){ once=1; if(getenv("SWR_VT")) vt_set(1); } }   /* test smooth clock w/o recording */
   if(limiter_trace)trace_enqueued=plat_ns();
   g_frames++; vt_frame();

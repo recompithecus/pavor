@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Sidecar for the draft-3 (any screen) test with the real game on aka, beside the harness's game (same
-XDG_RUNTIME_DIR; the game started with CHK_TEST_PAIR_CODE=1, so the module also prints each pairing code to its stderr,
+XDG_RUNTIME_DIR; the module a test build (cc -DCHK_SOCKET_TEST), which also prints each pairing code to its stderr,
 which the harness keeps in $OUT/stdout.txt). Every message goes to $OUT/side.jsonl, a summary to stdout.
 
   python3 any-screen-side.py [--reader DIR/dread-reader.py] [--set NAME]
@@ -12,9 +12,10 @@ T_READER, T_END):
   T_PAIR   TCP pair_begin with note "cert 0123456789abcdef" (the corner box shows for 6 s: stills), a wrong code,
            the right one: a token; auth with it on a new TCP connection, which stays for the rest
   T_COST   while Samus walks: 10 s of 5 Hz small reads (the baseline), then 30 s of 5 Hz strided reads of the
-           minimap grid's fog byte (650 x 300 cells, 72 apart, from grid+0x118+8), each with if_changed = the last
-           hash: frame_cost_ns, unchanged share, bytes; then 15 s of the same grid in chunks of
-           limits.strided_hint_count cells, one read per chunk on consecutive frames. A TCP connection opened at
+           minimap grid's fog byte (650 x 300 cells, 72 apart, from grid+0x118+8) as 3 entries of
+           limits.max_strided_count in one read, each with if_changed = its last hash: frame_cost_ns, unchanged
+           share, bytes; then 15 s of the same grid in chunks of limits.strided_hint_count cells, one read per chunk
+           on consecutive frames. A TCP connection opened at
            T_COST without auth must be closed after 10 s with error unauthorized
   T_HELD   pause by request: the strided bytes against the same bytes read as plain ranges (14 MB in 1 MiB reads,
            every one in the held frame), twice unchanged; pair_begin while held (the code under PAUSE for 6 s:
@@ -137,7 +138,7 @@ def u64(b):
 
 
 def code_from_stdout(after_bytes):
-    """the newest test pairing code the module printed (CHK_TEST_PAIR_CODE=1) after offset after_bytes"""
+    """the newest test pairing code the module printed (a -DCHK_SOCKET_TEST build) after offset after_bytes"""
     end = time.monotonic() + 5
     while time.monotonic() < end:
         with open(os.path.join(OUT, "stdout.txt"), "rb") as f:
@@ -177,8 +178,8 @@ def main():
           and all(c in h["caps"] for c in ("read", "pause", "tcp", "pairing", "strided")),
           f"Unix hello: proto {h and h.get('proto')}, proto_minor {h and h.get('proto_minor')}, auth_required {h and h.get('auth_required')}, abi {h and h['runtime']['abi']}, caps {h and h['caps']}, limits {h and h['limits']}")
     main_base = next(m["base"] for m in h["modules"] if m["name"] == "main")
-    hint = h["limits"].get("strided_hint_count")
-    check(hint == 65000, f"limits.strided_hint_count: {hint}")
+    hint, mcount = h["limits"].get("strided_hint_count"), h["limits"].get("max_strided_count")
+    check(hint == 65000 and mcount == 65000, f"limits.strided_hint_count {hint}, max_strided_count {mcount}")
     while True:   # the game runs once a read answers
         r = u.ask({"type": "read", "ranges": [[main_base + 0x1CBA088, 8]]}, timeout=60, quiet=True)
         if r and r.get("results") and r["results"][0].get("ok"):
@@ -213,7 +214,7 @@ def main():
     log("CORNER BOX SHOWS from", time.monotonic() - t0)
     time.sleep(6.0)   # stills every 2 s
     a = t.ask({"type": "pair", "code": wrong(code or "000000"), "client": "aka sidecar"})
-    check(a and a.get("code") == "bad_code", f"a wrong code: {a}")
+    check(a and a.get("code") == "bad_code" and a.get("tries_left") == 4, f"a wrong code: {a}")
     a = t.ask({"type": "pair", "code": code or "", "client": "aka sidecar"})
     token, token_id = (a or {}).get("token"), (a or {}).get("token_id")
     check(a and a.get("ok") and token and len(token) == 43 and token_id, f"the right code: ok, token_id {token_id}")
@@ -239,25 +240,27 @@ def main():
         if a and "frame_cost_ns" in a:
             base_cost.append(a["frame_cost_ns"])
         time.sleep(0.2)
-    cost, unchanged, changed, nbytes, last, sizes, frames = [], 0, 0, 0, None, [], []
+    cost, unchanged, changed, nbytes, last, sizes, frames = [], 0, 0, 0, {}, [], []
     st = time.monotonic()
-    while time.monotonic() - st < 30:   # 5 Hz strided fog reads, as adam-reader would
-        e = {"addr": fog, "elem": 1, "count": NCELL, "stride": STRIDE}
-        if last:
-            e["if_changed"] = last
-        a = t.ask({"type": "read", "ranges": [[gr + 0xD63D78, 8]], "strided": [e]}, quiet=True)
-        if a and a.get("strided") and a["strided"][0].get("ok"):
-            s = a["strided"][0]
+    while time.monotonic() - st < 30:   # 5 Hz strided fog reads of the whole grid: 3 entries in one read
+        es = []
+        for s0 in range(0, NCELL, mcount):
+            e = {"addr": fog + s0 * STRIDE, "elem": 1, "count": min(mcount, NCELL - s0), "stride": STRIDE}
+            if s0 in last:
+                e["if_changed"] = last[s0]
+            es.append((s0, e))
+        a = t.ask({"type": "read", "ranges": [[gr + 0xD63D78, 8]], "strided": [e for _, e in es]}, quiet=True)
+        if a and a.get("strided") and all(x.get("ok") for x in a["strided"]):
             cost.append(a["frame_cost_ns"]); frames.append(a["frame"])
-            if s.get("unchanged"):
-                unchanged += 1
-            else:
-                changed += 1
-                d = base64.b64decode(s["data"]); nbytes += len(d); sizes.append(len(s["data"]))
-                ok_len = len(d) == NCELL
-                if not ok_len:
-                    check(False, f"strided data length {len(d)}")
-            last = s["hash"]
+            for (s0, e), x in zip(es, a["strided"]):
+                if x.get("unchanged"):
+                    unchanged += 1
+                else:
+                    changed += 1
+                    d = base64.b64decode(x["data"]); nbytes += len(d); sizes.append(len(x["data"]))
+                    if len(d) != e["count"]:
+                        check(False, f"strided data length {len(d)}")
+                last[s0] = x["hash"]
         time.sleep(0.2)
     n = len(cost)
     log(f"COST baseline small reads: n {len(base_cost)} median {statistics.median(base_cost)/1e3 if base_cost else 0:.1f} us p95 {pct(base_cost, .95)/1e3:.1f} max {max(base_cost or [0])/1e3:.1f}")
@@ -293,19 +296,21 @@ def main():
     check(p and p.get("paused") is True, f"pause by request: {p}")
     time.sleep(0.5)
     gr = grid()
-    e = {"addr": gr + CELL_BASE + 8, "elem": 1, "count": NCELL, "stride": STRIDE}
-    a1 = t.ask({"type": "read", "strided": [e]}, quiet=True)
+    es = [{"addr": gr + CELL_BASE + 8 + s0 * STRIDE, "elem": 1, "count": min(mcount, NCELL - s0), "stride": STRIDE} for s0 in range(0, NCELL, mcount)]
+    a1 = t.ask({"type": "read", "strided": es}, quiet=True)
     plain, frames_seen = bytearray(), set()
     span = NCELL * STRIDE
     for off in range(0, span, 1 << 20):
         a = u.ask({"type": "read", "ranges": [[gr + CELL_BASE + off, min(1 << 20, span - off)]]}, quiet=True)
         frames_seen.add(a["frame"]); plain += base64.b64decode(a["results"][0]["data"])
-    s1 = a1["strided"][0] if a1 else {}
-    d1 = base64.b64decode(s1.get("data", ""))
+    sl = a1["strided"] if a1 else []
+    d1 = b"".join(base64.b64decode(x.get("data", "")) for x in sl)
     check(len(frames_seen) == 1 and a1 and a1["frame"] in frames_seen, f"held: one frame for all reads ({frames_seen}, strided {a1 and a1['frame']})")
     check(d1 == bytes(plain[8::STRIDE]) and len(d1) == NCELL, f"strided bytes equal the plain reads' [8::72] ({len(d1)} bytes, {sum(1 for b in d1 if b)} non-zero)")
-    a2 = t.ask({"type": "read", "strided": [dict(e, if_changed=s1.get("hash"))]}, quiet=True)
-    check(a2 and a2["strided"][0].get("unchanged") is True and a2["strided"][0].get("hash") == s1.get("hash"), f"held, if_changed = the hash: unchanged ({a2 and a2['strided']})")
+    a2 = t.ask({"type": "read", "strided": [dict(e, if_changed=x.get("hash")) for e, x in zip(es, sl)]}, quiet=True)
+    check(a2 and len(a2["strided"]) == 3 and all(x.get("unchanged") is True for x in a2["strided"]), f"held, if_changed = the hashes: unchanged ({a2 and a2['strided']})")
+    a3 = t.ask({"type": "read", "strided": [dict(es[0], count=NCELL)]}, quiet=True)
+    check(a3 and a3.get("code") == "too_large", f"the whole grid in one entry: {a3}")
     at = stdout_size()
     a = u.ask({"type": "pair_begin", "client": "held test"})
     code = code_from_stdout(at)
@@ -328,8 +333,10 @@ def main():
     at_codes = [u.ask({"type": "pair", "code": "000000" if k % 2 else "999999"}) for k in range(6)]
     codes = [x.get("code") for x in at_codes if x]
     a = u.ask({"type": "pair_begin"})
-    check(codes[:5].count("bad_code") >= 4 and codes[5] == "locked" and a and a.get("code") == "locked",
-          f"five wrong codes lock pairing: {codes}, then pair_begin: {a and a.get('code')}")
+    tl = [x.get("tries_left") for x in at_codes if x]
+    check(codes[:5] == ["bad_code"] * 5 and tl[:5] == [4, 3, 2, 1, 0] and at_codes[4].get("retry_in") == 60 and codes[5] == "locked"
+          and 59 <= at_codes[5].get("retry_in", 0) <= 60 and a and a.get("code") == "locked" and 59 <= a.get("retry_in", 0) <= 60,
+          f"five wrong codes lock pairing: {codes}, tries_left {tl}, retry_in {[x.get('retry_in') for x in at_codes]}, then pair_begin: {a}")
 
     if args.reader:
         until("T_READER")

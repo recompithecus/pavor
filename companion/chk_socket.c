@@ -9,7 +9,7 @@
 
    - Socket: $XDG_RUNTIME_DIR/<runtime name>/<title id>.sock, folder 0700, socket 0600. When XDG_RUNTIME_DIR is unset
      or not writable (Korri's sandbox): <data root>/companion/<title id>.sock, bound relative to the working folder,
-     socket 0660. No TCP, no /tmp fallback.
+     socket 0660. No /tmp fallback. Draft 3 adds TCP on 127.0.0.1 only (below).
    - Same user or root only: every connection's SO_PEERCRED uid must be ours or 0, or it is closed at once (root can
      read all of the game's memory through /proc already).
    - The pause (draft 1, caps "pause"; ABI 2 runtimes only): requests pause and resume, a controller chord (default:
@@ -59,8 +59,11 @@
 #define AUTH_BAD_MAX 5              /* bad tokens on one TCP connection before it is closed */
 #define AUTH_WAIT_NS (10ull * 1000000000ull)    /* a TCP client that has not authenticated by then is closed */
 #define PAIR_NOTE_MAX 40            /* pair_begin's note, the code's second line */
-#define STRIDED_HINT_COUNT 65000    /* limits.strided_hint_count, not enforced: 100 grid rows, a gather of about 215 us
-                                       median / 255 us p95 cold on aka (Ryzen 5 7600X); the whole grid is 3 reads */
+#define MAX_STRIDED_COUNT 65000     /* count of one strided entry (limits.max_strided_count): 100 grid rows, a gather of
+                                       about 215 us median / 255 us p95 cold on aka (Ryzen 5 7600X), so one gather holds the
+                                       runtime's memory-map lock no longer; the whole grid is 3 entries or 3 reads */
+#define STRIDED_HINT_COUNT MAX_STRIDED_COUNT   /* limits.strided_hint_count: the count a client should use per read */
+#define MAX_STRIDED_ELEM 16
 #define MAX_PAIRS 32                /* tokens in pairs.json */
 #define MAX_CLIENTS 8
 #define MAX_IN (64u << 10)          /* largest client message, bytes of JSON */
@@ -225,11 +228,14 @@ static void cl_flush(int i) {
     else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
     else if (w < 0 && errno == EINTR) continue;
     else { cl_drop(i); return; } } }
-static void send_error(int i, int has_id, uint64_t id, const char *code, const char *msg) {
+/* an error; fields: NULL, or more members for clients to act on (draft 3: \"tries_left\":N, \"retry_in\":S) */
+static void send_error_with(int i, int has_id, uint64_t id, const char *code, const char *msg, const char *fields) {
   Buf b = {0}; B_LIT(&b, "{\"type\":\"error\",\"id\":");
   if (has_id) b_fmt(&b, "%llu", (unsigned long long)id); else B_LIT(&b, "null");
-  B_LIT(&b, ",\"code\":"); b_str(&b, code); B_LIT(&b, ",\"message\":"); b_str(&b, msg); B_LIT(&b, "}");
-  cl_queue(i, &b); free(b.p); }
+  B_LIT(&b, ",\"code\":"); b_str(&b, code); B_LIT(&b, ",\"message\":"); b_str(&b, msg);
+  if (fields) { B_LIT(&b, ","); b_add(&b, fields, strlen(fields)); }
+  B_LIT(&b, "}"); cl_queue(i, &b); free(b.p); }
+static void send_error(int i, int has_id, uint64_t id, const char *code, const char *msg) { send_error_with(i, has_id, id, code, msg, NULL); }
 static void send_hello(int i) {
   const struct chk_runtime_info *r = g_ri; Buf b = {0};
   b_fmt(&b, "{\"type\":\"hello\",\"proto\":%d,\"proto_minor\":%d,\"auth_required\":%s,\"runtime\":{\"name\":", PROTO, PROTO_MINOR,
@@ -246,11 +252,12 @@ static void send_hello(int i) {
         g_can_pause ? (g_can_act ? (chk_audio_allow ? (chk_rumble ? (g_emmi_hooked ? ",\"pause\",\"options\",\"markers\",\"hud\",\"ui_sound\",\"haptic\",\"emmi_alert\"" : ",\"pause\",\"options\",\"markers\",\"hud\",\"ui_sound\",\"haptic\"") : ",\"pause\",\"options\",\"markers\",\"hud\",\"ui_sound\"") : ",\"pause\",\"options\",\"markers\",\"hud\"") : ",\"pause\"") : "",
         g_tcp_listen >= 0 ? ",\"tcp\"" : "", g_can_note ? ",\"pairing\"" : "", g_can_stride ? ",\"strided\"" : "");
   b_fmt(&b, "\"limits\":{\"max_message\":%u,\"max_ranges\":%u,\"max_read_bytes\":%u,\"max_pending\":%u,\"max_clients\":%u", MAX_IN, MAX_RANGES, MAX_READ_BYTES, MAX_PENDING, MAX_CLIENTS);
-  if (g_can_stride) b_fmt(&b, ",\"max_strided\":%u,\"max_strided_bytes\":%u,\"max_strided_span\":%u,\"max_read_total\":%u,\"strided_hint_count\":%u",
-                          MAX_STRIDED, MAX_STRIDED_BYTES, STRIDED_SPAN, MAX_READ_TOTAL, STRIDED_HINT_COUNT);
+  if (g_can_stride) b_fmt(&b, ",\"max_strided\":%u,\"max_strided_count\":%u,\"max_strided_bytes\":%u,\"max_strided_span\":%u,\"max_read_total\":%u,\"strided_hint_count\":%u",
+                          MAX_STRIDED, MAX_STRIDED_COUNT, MAX_STRIDED_BYTES, STRIDED_SPAN, MAX_READ_TOTAL, STRIDED_HINT_COUNT);
   B_LIT(&b, "}}");
   cl_queue(i, &b); free(b.p); }
 static uint64_t xxh64(const uint8_t *p, size_t n, uint64_t seed);
+static const char *read_error(int rc) { return rc == CHK_ERR_UNMAPPED ? "unmapped" : rc == CHK_ERR_ARGS ? "bad_range" : "platform"; }   /* a range's or entry's error */
 static void send_read(Req *q) {
   if (q->kind == K_EVENT) { Buf b = {0}; b_add(&b, q->text, strlen(q->text));
     for (int i = 0; i < MAX_CLIENTS; i++) if (g_cl[i].fd >= 0 && g_cl[i].authed) cl_queue(i, &b);   /* never to a TCP client before auth */
@@ -271,13 +278,13 @@ static void send_read(Req *q) {
   for (uint32_t k = 0; k < q->n; k++) {
     if (k) B_LIT(&b, ",");
     if (q->rc[k] == CHK_OK) { B_LIT(&b, "{\"ok\":true,\"data\":"); b_b64(&b, q->data + off, q->len[k]); B_LIT(&b, "}"); }
-    else b_fmt(&b, "{\"ok\":false,\"error\":\"%s\"}", q->rc[k] == CHK_ERR_UNMAPPED ? "unmapped" : q->rc[k] == CHK_ERR_ARGS ? "bad_range" : "platform");
+    else b_fmt(&b, "{\"ok\":false,\"error\":\"%s\"}", read_error(q->rc[k]));
     off += q->len[k]; }
   B_LIT(&b, "]");
   if (q->ns) {   /* draft 3: each entry's xxh64, and its bytes unless the client has them (if_changed) */
     B_LIT(&b, ",\"strided\":[");
     for (uint32_t k = 0; k < q->ns; k++) { if (k) B_LIT(&b, ",");
-      if (q->st[k].rc != CHK_OK) { b_fmt(&b, "{\"ok\":false,\"error\":\"%s\"}", q->st[k].rc == CHK_ERR_UNMAPPED ? "unmapped" : q->st[k].rc == CHK_ERR_ARGS ? "bad_range" : "platform"); continue; }
+      if (q->st[k].rc != CHK_OK) { b_fmt(&b, "{\"ok\":false,\"error\":\"%s\"}", read_error(q->st[k].rc)); continue; }
       size_t n = (size_t)q->st[k].count * q->st[k].elem; uint64_t h = xxh64(q->st[k].data, n, 0);
       b_fmt(&b, "{\"ok\":true,\"hash\":\"%016llx\"", (unsigned long long)h);
       if (q->st[k].has_if && q->st[k].if_hash == h) B_LIT(&b, ",\"unchanged\":true}");
@@ -452,8 +459,9 @@ static int pair_tick(void) {   /* the server thread's poll time-out, ms: until t
   return (int)((PR.expires_ns - t) / 1000000ull) + 1; }
 static int pair_locked(int i, uint64_t id) {   /* answers locked while pairing is locked */
   uint64_t t = now_ns(); if (t >= PR.locked_until_ns) return 0;
-  char m[128]; snprintf(m, sizeof m, "too many wrong codes: pairing is locked for %llu s more", (unsigned long long)((PR.locked_until_ns - t) / 1000000000ull + 1));
-  send_error(i, 1, id, "locked", m); return 1; }
+  unsigned long long in = (PR.locked_until_ns - t + 999999999ull) / 1000000000ull; char m[96], f[32];
+  snprintf(m, sizeof m, "too many wrong codes: pairing is locked for %llu s more", in); snprintf(f, sizeof f, "\"retry_in\":%llu", in);
+  send_error_with(i, 1, id, "locked", m, f); return 1; }
 static void send_connect_events(int i);
 static void client_authed(int i, const char *token_id) {   /* a TCP client is in: counted, and the state now, as at a Unix connect */
   Client *c = &g_cl[i]; if (c->authed) return;
@@ -472,7 +480,9 @@ static void pair_begin(int i, uint64_t id, const char *client, const char *line2
   else snprintf(note, sizeof note, "Pairing code  %.3s %.3s%s%s", PR.code, PR.code + 3, PR.client[0] ? "\nfor " : "", PR.client);
   overlay_note(note);
   glog("pairing: a code shows for %llu s%s%s (asked by a %s client)", (unsigned long long)(g_pair_code_ns / 1000000000ull), PR.client[0] ? " for " : "", PR.client, g_cl[i].tcp ? "TCP" : "Unix");
-  if (getenv("CHK_TEST_PAIR_CODE")) fprintf(stderr, "chk_socket: TEST pairing code %s\n", PR.code);   /* tests only: the code is otherwise only on screen */
+#ifdef CHK_SOCKET_TEST   /* test builds only (cc -DCHK_SOCKET_TEST): the code also on stderr; the shipped module shows it only on screen */
+  fprintf(stderr, "chk_socket: TEST pairing code %s\n", PR.code);
+#endif
   Buf b = {0}; b_fmt(&b, "{\"type\":\"pair_begin\",\"id\":%llu,\"ok\":true,\"expires_in\":%llu}", (unsigned long long)id, (unsigned long long)(g_pair_code_ns / 1000000000ull));
   cl_queue(i, &b); free(b.p); }
 static void pair_try(int i, uint64_t id, const char *code_in, const char *client) {
@@ -482,14 +492,17 @@ static void pair_try(int i, uint64_t id, const char *code_in, const char *client
   code[k] = 0;
   if (bad || k != 6) { send_error(i, 1, id, "bad_request", "code is the 6 digits the game shows, as a string"); return; }
   pair_tick();
-  if (!PR.active) { send_error(i, 1, id, "expired", "no pairing code is showing (none asked, or its 120 s are over): send pair_begin"); return; }
+  if (!PR.active) { char m[112]; snprintf(m, sizeof m, "no pairing code is showing (none asked, or its %llu s are over): send pair_begin", (unsigned long long)(g_pair_code_ns / 1000000000ull));
+    send_error(i, 1, id, "expired", m); return; }
   if (!same(code, PR.code, 6)) {
     if (++PR.wrong >= PAIR_WRONG_MAX) { PR.wrong = 0; PR.locked_until_ns = now_ns() + g_pair_lock_ns; pair_clear("too many wrong codes");
       glog("pairing: %d wrong codes, locked for %llu s", PAIR_WRONG_MAX, (unsigned long long)(g_pair_lock_ns / 1000000000ull));
-      char m[128]; snprintf(m, sizeof m, "wrong code; that was the fifth: the code is void and pairing is locked for %llu s", (unsigned long long)((g_pair_lock_ns + 999999999ull) / 1000000000ull));
-      send_error(i, 1, id, "bad_code", m); return; }
-    char m[96]; snprintf(m, sizeof m, "wrong code (%d of %d before pairing locks)", PR.wrong, PAIR_WRONG_MAX); send_error(i, 1, id, "bad_code", m); return; }
-  if (g_npairs >= MAX_PAIRS) { send_error(i, 1, id, "limit", "32 devices are paired: unpair one first"); return; }
+      unsigned long long in = (g_pair_lock_ns + 999999999ull) / 1000000000ull; char m[128], f[48];
+      snprintf(m, sizeof m, "wrong code %d of %d: the code is void and pairing is locked for %llu s", PAIR_WRONG_MAX, PAIR_WRONG_MAX, in);
+      snprintf(f, sizeof f, "\"tries_left\":0,\"retry_in\":%llu", in); send_error_with(i, 1, id, "bad_code", m, f); return; }
+    char m[96], f[32]; snprintf(m, sizeof m, "wrong code (%d of %d before pairing locks)", PR.wrong, PAIR_WRONG_MAX);
+    snprintf(f, sizeof f, "\"tries_left\":%d", PAIR_WRONG_MAX - PR.wrong); send_error_with(i, 1, id, "bad_code", m, f); return; }
+  if (g_npairs >= MAX_PAIRS) { char m[64]; snprintf(m, sizeof m, "%d devices are paired: unpair one first", MAX_PAIRS); send_error(i, 1, id, "limit", m); return; }
   uint8_t raw[32], tid[8]; if (!random_bytes(raw, sizeof raw) || !random_bytes(tid, sizeof tid)) { send_error(i, 1, id, "not_ready", "no random numbers"); return; }
   static const char U[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";   /* base64url, no padding: 43 characters */
   char token[48]; size_t o = 0;
@@ -713,7 +726,7 @@ static void act(Req *r) {
     live[sizeof live - 1] = 0;
     if (r->kind == K_MARK_ADD) {
       if (strcmp(live, r->area)) { char m[96]; snprintf(m, sizeof m, "markers go only into the live area, %s", live); reply_error(r, "wrong_area", m); return; }
-      if (count >= MARKER_LIMIT) { reply_error(r, "limit", "the area has 6 markers, the game's limit"); return; }
+      if (count >= MARKER_LIMIT) { char m[64]; snprintf(m, sizeof m, "the area has %d markers, the game's limit", MARKER_LIMIT); reply_error(r, "limit", m); return; }
       uint64_t tab = rdp(rdp(g_main + D_STRTAB)), empty = tab ? tab + 0x10 : 0, id;
       float pos[2] = {(float)r->x, (float)r->y - 100.0f};   /* the game's add takes the box's bottom centre: y - 100 */
       uint64_t ep = empty ? put(&empty, 8) : 0, pp = put(pos, 8);
@@ -846,7 +859,7 @@ static void j_strided(J *j, Req *q, int *bad_if) {
         if (j_end(j, '}')) break; }
       if (j->err) return;
       q->st[k].addr = addr; q->st[k].stride = stride;
-      q->st[k].elem = ha && he && hc && hs && elem <= 16 ? (uint32_t)elem : 0;   /* 0: bad_request below */
+      q->st[k].elem = ha && he && hc && hs && elem <= MAX_STRIDED_ELEM ? (uint32_t)elem : 0;   /* 0: bad_request below */
       q->st[k].count = count > MAX_STRIDED_BYTES ? MAX_STRIDED_BYTES + 1 : (uint32_t)count; }
     if (j_end(j, ']')) return; } }
 
@@ -902,9 +915,10 @@ static void handle(int i, const char *m, size_t n) {
     free(q);
     if (!has_id) { send_error(i, 0, 0, "bad_request", "a request needs an integer id"); return; }
     if (admin && g_cl[i].tcp) { send_error(i, 1, id, "unauthorized", "unpair and pairs are for the game machine's own (Unix socket) clients"); return; }
-    if (!strcmp(type, "pair_begin")) {   /* note: printable ASCII, at most 40 characters (a longer one was cut at 63: still too long) */
+    if (!strcmp(type, "pair_begin")) {   /* note: printable ASCII, at most PAIR_NOTE_MAX characters (one cut at 63 is still too long) */
       size_t nl = strlen(pnote); int ok = nl <= PAIR_NOTE_MAX; for (size_t k = 0; ok && k < nl; k++) if (pnote[k] < 0x20 || pnote[k] > 0x7E) ok = 0;
-      if (!ok) send_error(i, 1, id, "bad_request", "note is printable ASCII, at most 40 characters"); else pair_begin(i, id, client, pnote); }
+      if (ok) pair_begin(i, id, client, pnote);
+      else { char m[64]; snprintf(m, sizeof m, "note is printable ASCII, at most %d characters", PAIR_NOTE_MAX); send_error(i, 1, id, "bad_request", m); } }
     else if (!strcmp(type, "pair")) pair_try(i, id, code, client);
     else if (!strcmp(type, "auth")) { if (!token[0]) send_error(i, 1, id, "bad_request", "auth needs token"); else auth_try(i, id, token); }
     else if (!strcmp(type, "unpair")) { if (!token_id[0]) send_error(i, 1, id, "bad_request", "unpair needs token_id"); else unpair(i, id, token_id); }
@@ -962,12 +976,14 @@ static void handle(int i, const char *m, size_t n) {
   if (q->n > MAX_RANGES) { send_error(i, 1, id, "too_large", "more ranges than limits.max_ranges"); free(q); return; }
   uint64_t total = 0; for (uint32_t k = 0; k < q->n; k++) { if (!q->len[k]) { send_error(i, 1, id, "bad_request", "a range has length 0"); free(q); return; } total += q->len[k]; }
   if (total > MAX_READ_BYTES) { send_error(i, 1, id, "too_large", "the ranges add up to more than limits.max_read_bytes"); free(q); return; }
-  if (q->ns > MAX_STRIDED) { send_error(i, 1, id, "too_large", "more strided entries than limits.max_strided (8)"); free(q); return; }
+  if (q->ns > MAX_STRIDED) { char m[64]; snprintf(m, sizeof m, "more strided entries than limits.max_strided (%u)", MAX_STRIDED); send_error(i, 1, id, "too_large", m); free(q); return; }
   if (bad_if) { send_error(i, 1, id, "bad_request", "if_changed is a hash from an earlier answer: 16 hex digits"); free(q); return; }
   uint64_t stotal = 0;
   for (uint32_t k = 0; k < q->ns; k++) {
     uint64_t el = q->st[k].elem, cn = q->st[k].count, sd = q->st[k].stride;
-    if (!el || !cn || sd < el) { send_error(i, 1, id, "bad_request", "a strided entry needs integers addr, elem (1..16), count (1 or more) and stride (elem or more)"); free(q); return; }
+    if (!el || !cn || sd < el) { char m[128]; snprintf(m, sizeof m, "a strided entry needs integers addr, elem (1..%u), count (1 or more) and stride (elem or more)", MAX_STRIDED_ELEM);
+      send_error(i, 1, id, "bad_request", m); free(q); return; }
+    if (cn > MAX_STRIDED_COUNT) { char m[96]; snprintf(m, sizeof m, "a strided entry's count is more than limits.max_strided_count (%u)", MAX_STRIDED_COUNT); send_error(i, 1, id, "too_large", m); free(q); return; }
     if (el * cn > MAX_STRIDED_BYTES) { send_error(i, 1, id, "too_large", "a strided entry's count * elem is more than limits.max_strided_bytes"); free(q); return; }
     if ((cn - 1) * sd + el > STRIDED_SPAN) { send_error(i, 1, id, "too_large", "a strided entry spans more than limits.max_strided_span"); free(q); return; }
     stotal += el * cn; }

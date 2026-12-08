@@ -219,7 +219,7 @@ static void any_screen(const char *dir, const char *sock, int c) {
   puts("V1 hello, Unix: proto 0, proto_minor 3, no auth, caps tcp pairing strided");
   int u = cl_connect(sock);
   CHECK(cl_recv(u) && strstr(msg, "\"proto\":0,\"proto_minor\":3,\"auth_required\":false") && strstr(msg, "\"emmi_alert\",\"tcp\",\"pairing\",\"strided\"]")
-        && strstr(msg, "\"max_strided\":8,\"max_strided_bytes\":1048576,\"max_strided_span\":16777216,\"max_read_total\":2097152,\"strided_hint_count\":65000}"), "hello: proto 0, proto_minor 3, auth_required false, caps end tcp, pairing, strided; strided limits and strided_hint_count 65000");
+        && strstr(msg, "\"max_strided\":8,\"max_strided_count\":65000,\"max_strided_bytes\":1048576,\"max_strided_span\":16777216,\"max_read_total\":2097152,\"strided_hint_count\":65000}"), "hello: proto 0, proto_minor 3, auth_required false, caps end tcp, pairing, strided; strided limits and strided_hint_count 65000");
   CHECK(cl_until(u, "\"cause\":\"connect\""), "a Unix client gets the connect events at once");
 
   puts("A1 TCP before auth: hello with auth_required, no events, only auth and pairing");
@@ -249,7 +249,7 @@ static void any_screen(const char *dir, const char *sock, int c) {
   CHECK(cl_recv(t) == 0 || !strstr(msg, code), "the code is not sent to any client");
   puts("P2 a wrong code, then the right one: a token, the note cleared, the connection in");
   wrong_of(code, wrong); snprintf(m, sizeof m, "{\"type\":\"pair\",\"id\":321,\"code\":\"%s\"}", wrong); cl_send(t, m);
-  CHECK(cl_until(t, "\"id\":321") && strstr(msg, "\"code\":\"bad_code\"") && strstr(msg, "1 of 5"), "wrong code: bad_code (1 of 5)");
+  CHECK(cl_until(t, "\"id\":321") && strstr(msg, "\"code\":\"bad_code\"") && strstr(msg, "1 of 5") && strstr(msg, "\"tries_left\":4"), "wrong code: bad_code (1 of 5), tries_left 4");
   snprintf(m, sizeof m, "{\"type\":\"pair\",\"id\":322,\"code\":\"%.3s %.3s\",\"client\":\"phone\"}", code, code + 3); cl_send(t, m);
   CHECK(cl_until(t, "\"id\":322") && strstr(msg, "\"ok\":true") && jstr("token", token1, sizeof token1) && jstr("token_id", tid1, sizeof tid1)
         && strlen(token1) == 43 && strspn(token1, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") == 43 && strlen(tid1) == 16, "right code (spaced as shown): token (43 base64url), token_id (16 hex)");
@@ -295,12 +295,12 @@ static void any_screen(const char *dir, const char *sock, int c) {
   for (int k = 0; k < 4; k++) { snprintf(m, sizeof m, "{\"type\":\"pair\",\"id\":%d,\"code\":\"%s\"}", 351 + k, wrong); cl_send(k & 1 ? t : u, m); bad += cl_until(k & 1 ? t : u, "bad_code"); }
   cl_send(u, "{\"type\":\"pair_begin\",\"id\":355}"); cl_until(u, "\"id\":355"); code_now(code); wrong_of(code, wrong);
   snprintf(m, sizeof m, "{\"type\":\"pair\",\"id\":356,\"code\":\"%s\"}", wrong); cl_send(t, m);
-  CHECK(bad == 4 && cl_until(t, "\"id\":356") && strstr(msg, "bad_code") && strstr(msg, "pairing is locked for 2 s"), "four wrong (Unix and TCP), a new pair_begin does not reset the count, the fifth: bad_code, locked");
+  CHECK(bad == 4 && cl_until(t, "\"id\":356") && strstr(msg, "bad_code") && strstr(msg, "pairing is locked for 2 s") && strstr(msg, "\"tries_left\":0,\"retry_in\":2}"), "four wrong (Unix and TCP), a new pair_begin does not reset the count, the fifth: bad_code, locked, tries_left 0, retry_in 2");
   note_now(n, sizeof n); CHECK(n[0] == 0, "the note cleared (the code is void)");
   snprintf(m, sizeof m, "{\"type\":\"pair\",\"id\":357,\"code\":\"%s\"}", code); cl_send(u, m);
-  CHECK(cl_until(u, "\"id\":357") && strstr(msg, "\"code\":\"locked\""), "the old right code now: locked");
+  CHECK(cl_until(u, "\"id\":357") && strstr(msg, "\"code\":\"locked\"") && strstr(msg, "\"retry_in\":2}"), "the old right code now: locked, retry_in 2");
   cl_send(t, "{\"type\":\"pair_begin\",\"id\":358}");
-  CHECK(cl_until(t, "\"id\":358") && strstr(msg, "\"code\":\"locked\""), "pair_begin while locked: locked");
+  CHECK(cl_until(t, "\"id\":358") && strstr(msg, "\"code\":\"locked\"") && strstr(msg, "\"retry_in\":"), "pair_begin while locked: locked, retry_in");
   usleep(1700000);   /* CHK_PAIR_LOCK_MS 1500 */
   cl_send(t, "{\"type\":\"pair_begin\",\"id\":359,\"client\":\"tablet\"}");
   CHECK(cl_until(t, "\"id\":359") && strstr(msg, "\"ok\":true") && code_now(code), "after the lock: pair_begin works again");
@@ -338,23 +338,33 @@ static void any_screen(const char *dir, const char *sock, int c) {
   CHECK(cl_until(ta, "\"id\":389") && strstr(msg, "\"ok\":true"), "the authenticated TCP client still reads");
   close(tw); close(ta);
 
-  puts("S1 strided: Dread's fog bytes, 195,000 cells 72 apart, against xxHash's reference");
+  puts("S1 strided: Dread's fog bytes, 195,000 cells 72 apart in 3 entries of 65,000 (max_strided_count), against xxHash's reference");
   static uint8_t want[NCELL], got[NCELL + 16]; char hash[24]; for (uint32_t k = 0; k < NCELL; k++) want[k] = (uint8_t)(k * 7 + 3);
-  int g0 = gathers;
-  cl_send(u, "{\"type\":\"read\",\"id\":400,\"strided\":[{\"addr\":1073741832,\"elem\":1,\"count\":195000,\"stride\":72}]}");
-  CHECK(cl_until(u, "\"id\":400") && strstr(msg, "\"results\":[],\"strided\":[{\"ok\":true,\"hash\":\"b575cf0d1752f180\",\"data\":\"") && gathers == g0 + 1, "no ranges, one entry: ok, hash b575cf0d1752f180 (python-xxhash), one gather");
-  { const char *d = strstr(msg, "\"data\":\""); size_t len = d ? b64dec(d + 8, got, sizeof got) : 0;
+  static const char *const H0[3] = {"f1e993a830355eca", "c8ea3c8daf5bde2d", "23d9b9f72f8b4ef3"};   /* python-xxhash of each third */
+  static char rq[1024];
+  /* a read of the three thirds; ifc[k]: its if_changed, or NULL */
+  #define THIRDS(idv, i0, i1, i2) do { const char *ifc_[3] = {i0, i1, i2}; int o_ = snprintf(rq, sizeof rq, "{\"type\":\"read\",\"id\":%d,\"strided\":[", idv); \
+    for (int k_ = 0; k_ < 3; k_++) o_ += snprintf(rq + o_, sizeof rq - o_, "%s{\"addr\":%llu,\"elem\":1,\"count\":65000,\"stride\":72%s%s%s}", k_ ? "," : "", \
+      (unsigned long long)(GRID + 8 + (uint64_t)k_ * 65000 * 72), ifc_[k_] ? ",\"if_changed\":\"" : "", ifc_[k_] ? ifc_[k_] : "", ifc_[k_] ? "\"" : ""); \
+    snprintf(rq + o_, sizeof rq - o_, "]}"); cl_send(u, rq); } while (0)
+  int g0 = gathers; THIRDS(400, NULL, NULL, NULL);
+  snprintf(m, sizeof m, "\"results\":[],\"strided\":[{\"ok\":true,\"hash\":\"%s\",\"data\":\"", H0[0]);
+  CHECK(cl_until(u, "\"id\":400") && strstr(msg, m) && strstr(msg, H0[1]) && strstr(msg, H0[2]) && gathers == g0 + 3, "no ranges, three entries: ok, each third's hash (python-xxhash), three gathers");
+  { size_t len = 0; const char *d = msg; for (int k = 0; k < 3 && (d = strstr(d, "\"data\":\"")); k++) { len += b64dec(d + 8, got + len, sizeof got - len); d += 8; }
     CHECK(len == NCELL && !memcmp(got, want, NCELL), "the data: every cell's fog byte, in order"); }
   puts("S2 unchanged skip");
-  cl_send(u, "{\"type\":\"read\",\"id\":401,\"strided\":[{\"addr\":1073741832,\"elem\":1,\"count\":195000,\"stride\":72,\"if_changed\":\"b575cf0d1752f180\"}]}");
-  CHECK(cl_until(u, "\"id\":401") && strstr(msg, "{\"ok\":true,\"hash\":\"b575cf0d1752f180\",\"unchanged\":true}") && !strstr(msg, "\"data\""), "if_changed = the hash: unchanged, no data");
+  THIRDS(401, H0[0], H0[1], H0[2]);
+  CHECK(cl_until(u, "\"id\":401") && strstr(msg, "{\"ok\":true,\"hash\":\"f1e993a830355eca\",\"unchanged\":true},{\"ok\":true,\"hash\":\"c8ea3c8daf5bde2d\",\"unchanged\":true},{\"ok\":true,\"hash\":\"23d9b9f72f8b4ef3\",\"unchanged\":true}") && !strstr(msg, "\"data\""), "if_changed = the hashes: unchanged, no data");
   pthread_mutex_lock(&mem_lk); at(GRID + 1234 * 72 + 8, 1)[0] ^= 0x40; pthread_mutex_unlock(&mem_lk);
-  cl_send(u, "{\"type\":\"read\",\"id\":402,\"strided\":[{\"addr\":1073741832,\"elem\":1,\"count\":195000,\"stride\":72,\"if_changed\":\"B575CF0D1752F180\"}]}");
-  CHECK(cl_until(u, "\"id\":402") && jstr("hash", hash, sizeof hash) && !strcmp(hash, "c2f6009503bad58f") && strstr(msg, "\"data\""), "one cell changed: data again, hash c2f6009503bad58f (python-xxhash); upper-case if_changed accepted");
+  THIRDS(402, "F1E993A830355ECA", H0[1], H0[2]);
+  CHECK(cl_until(u, "\"id\":402") && jstr("hash", hash, sizeof hash) && !strcmp(hash, "ef9c146d5f883571") && strstr(msg, "\"data\"") && strstr(msg, "\"hash\":\"c8ea3c8daf5bde2d\",\"unchanged\":true"),
+        "one cell of the first third changed: its data again, hash ef9c146d5f883571 (python-xxhash); the others unchanged; upper-case if_changed accepted");
   { const char *d = strstr(msg, "\"data\":\""); size_t len = d ? b64dec(d + 8, got, sizeof got) : 0; want[1234] ^= 0x40;
-    CHECK(len == NCELL && !memcmp(got, want, NCELL), "the data has the change"); }
-  cl_send(u, "{\"type\":\"read\",\"id\":403,\"strided\":[{\"addr\":1073741832,\"elem\":1,\"count\":195000,\"stride\":72,\"if_changed\":\"c2f6009503bad58f\"},{\"addr\":1073741832,\"elem\":1,\"count\":195000,\"stride\":72,\"if_changed\":\"b575cf0d1752f180\"}]}");
-  CHECK(cl_until(u, "\"id\":403") && strstr(msg, "\"strided\":[{\"ok\":true,\"hash\":\"c2f6009503bad58f\",\"unchanged\":true},{\"ok\":true,\"hash\":\"c2f6009503bad58f\",\"data\":"), "two entries: each judged on its own if_changed");
+    CHECK(len == 65000 && !memcmp(got, want, 65000), "the data has the change"); }
+  THIRDS(403, "ef9c146d5f883571", H0[0], NULL);
+  CHECK(cl_until(u, "\"id\":403") && strstr(msg, "\"strided\":[{\"ok\":true,\"hash\":\"ef9c146d5f883571\",\"unchanged\":true},{\"ok\":true,\"hash\":\"c8ea3c8daf5bde2d\",\"data\":"), "each entry judged on its own if_changed (an old hash: data)");
+  cl_send(u, "{\"type\":\"read\",\"id\":404,\"strided\":[{\"addr\":1073741832,\"elem\":1,\"count\":195000,\"stride\":72}]}");
+  CHECK(cl_until(u, "\"id\":404") && strstr(msg, "too_large") && strstr(msg, "max_strided_count (65000)"), "the whole grid in one entry: too_large (count over max_strided_count 65000)");
   puts("S3 the hash's other paths (reference values from python-xxhash) and wider elements");
   cl_send(u, "{\"type\":\"read\",\"id\":410,\"strided\":[{\"addr\":1342177280,\"elem\":1,\"count\":3,\"stride\":2},{\"addr\":1342177296,\"elem\":1,\"count\":13,\"stride\":1},{\"addr\":1342177344,\"elem\":1,\"count\":45,\"stride\":1},{\"addr\":1342178304,\"elem\":16,\"count\":48,\"stride\":32}]}");
   CHECK(cl_until(u, "\"id\":410") && strstr(msg, "\"hash\":\"44bc2cf5ad770999\",\"data\":\"YWJj\"") && strstr(msg, "\"hash\":\"09654208655d546e\"") && strstr(msg, "\"hash\":\"10fdd84d6409abdf\"") && strstr(msg, "\"hash\":\"8e03c838c596036f\""),
@@ -369,18 +379,18 @@ static void any_screen(const char *dir, const char *sock, int c) {
     {"{\"type\":\"read\",\"id\":422,\"strided\":[{\"addr\":1073741832,\"elem\":4,\"count\":2,\"stride\":2}]}", "bad_request"},
     {"{\"type\":\"read\",\"id\":423,\"strided\":[{\"addr\":1073741832,\"elem\":1,\"count\":0,\"stride\":72}]}", "bad_request"},
     {"{\"type\":\"read\",\"id\":424,\"strided\":[{\"addr\":1073741832,\"elem\":1,\"stride\":72}]}", "bad_request"},
-    {"{\"type\":\"read\",\"id\":425,\"strided\":[{\"addr\":1073741832,\"elem\":2,\"count\":600000,\"stride\":2}]}", "too_large"},
-    {"{\"type\":\"read\",\"id\":426,\"strided\":[{\"addr\":1073741832,\"elem\":1,\"count\":300000,\"stride\":72}]}", "too_large"},
+    {"{\"type\":\"read\",\"id\":425,\"strided\":[{\"addr\":1073741832,\"elem\":2,\"count\":65001,\"stride\":2}]}", "too_large"},
+    {"{\"type\":\"read\",\"id\":426,\"strided\":[{\"addr\":1073741832,\"elem\":1,\"count\":65000,\"stride\":300}]}", "too_large"},
     {"{\"type\":\"read\",\"id\":427,\"strided\":[{\"addr\":1,\"elem\":1,\"count\":1,\"stride\":1},{\"addr\":1,\"elem\":1,\"count\":1,\"stride\":1},{\"addr\":1,\"elem\":1,\"count\":1,\"stride\":1},{\"addr\":1,\"elem\":1,\"count\":1,\"stride\":1},{\"addr\":1,\"elem\":1,\"count\":1,\"stride\":1},{\"addr\":1,\"elem\":1,\"count\":1,\"stride\":1},{\"addr\":1,\"elem\":1,\"count\":1,\"stride\":1},{\"addr\":1,\"elem\":1,\"count\":1,\"stride\":1},{\"addr\":1,\"elem\":1,\"count\":1,\"stride\":1}]}", "too_large"},
-    {"{\"type\":\"read\",\"id\":428,\"ranges\":[[1073741832,1048576]],\"strided\":[{\"addr\":1073741832,\"elem\":16,\"count\":65536,\"stride\":16},{\"addr\":1073741832,\"elem\":1,\"count\":1,\"stride\":1}]}", "too_large"},
+    {"{\"type\":\"read\",\"id\":428,\"ranges\":[[1073741832,1048576]],\"strided\":[{\"addr\":1073741832,\"elem\":16,\"count\":65000,\"stride\":16},{\"addr\":1073741832,\"elem\":16,\"count\":65000,\"stride\":16}]}", "too_large"},
     {"{\"type\":\"read\",\"id\":429,\"strided\":[{\"addr\":1073741832,\"elem\":1,\"count\":1,\"stride\":1,\"if_changed\":\"xyz\"}]}", "bad_request"},
     {"{\"type\":\"read\",\"id\":430,\"ranges\":[],\"strided\":[]}", "bad_request"}};
-  static const char *const what[] = {"elem 0", "elem 17", "stride below elem", "count 0", "no count", "count * elem over 1 MiB", "span over 16 MiB (300,000 cells 72 apart)",
-    "nine entries", "ranges 1 MiB + strided 1 MiB + 1 byte: over 2 MiB", "if_changed not 16 hex digits", "no ranges and no strided entry"};
+  static const char *const what[] = {"elem 0", "elem 17", "stride below elem", "count 0", "no count", "count 65,001: over max_strided_count", "span over 16 MiB (65,000 elements 300 apart)",
+    "nine entries", "ranges 1 MiB + strided 2 x 1,040,000 bytes: over 2 MiB", "if_changed not 16 hex digits", "no ranges and no strided entry"};
   for (size_t k = 0; k < sizeof L / sizeof L[0]; k++) { char idn[16]; snprintf(idn, sizeof idn, "\"id\":%d", 420 + (int)k); cl_send(u, L[k][0]);
     snprintf(m, sizeof m, "%s: %s", what[k], L[k][1]); CHECK(cl_until(u, idn) && strstr(msg, L[k][1]), m); }
-  cl_send(u, "{\"type\":\"read\",\"id\":440,\"ranges\":[[1073741832,1]],\"strided\":[{\"addr\":1610612736,\"elem\":1,\"count\":4,\"stride\":8},{\"addr\":1073741832,\"elem\":16,\"count\":65536,\"stride\":16}]}");
-  CHECK(cl_until(u, "\"id\":440") && strstr(msg, "\"results\":[{\"ok\":true,\"data\":\"Aw==\"}],\"strided\":[{\"ok\":false,\"error\":\"unmapped\"},{\"ok\":true,"), "unmapped entry: ok false, unmapped; the range and the other entry (exactly 1 MiB) still answered");
+  cl_send(u, "{\"type\":\"read\",\"id\":440,\"ranges\":[[1073741832,1]],\"strided\":[{\"addr\":1610612736,\"elem\":1,\"count\":4,\"stride\":8},{\"addr\":1073741832,\"elem\":16,\"count\":65000,\"stride\":16}]}");
+  CHECK(cl_until(u, "\"id\":440") && strstr(msg, "\"results\":[{\"ok\":true,\"data\":\"Aw==\"}],\"strided\":[{\"ok\":false,\"error\":\"unmapped\"},{\"ok\":true,"), "unmapped entry: ok false, unmapped; the range and the other entry (1,040,000 bytes) still answered");
 
   puts("X2 all places taken: a Unix client takes the place of the oldest TCP client that never authenticated");
   int tc[8], nt = 0, full = 0;   /* limits.max_clients */

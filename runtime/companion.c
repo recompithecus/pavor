@@ -20,6 +20,7 @@
 #define _GNU_SOURCE 1
 #include "rt.h"
 #include "companion.h"
+#include "companion_overlay.h"
 
 #if defined(__linux__)
 #include <dlfcn.h>
@@ -260,9 +261,9 @@ int chk_hook(uint64_t pc, ChkHookCb cb, void* ctx){
 void chk_ui_sound(const char* name, int play){ extern void audio_ui_sound(const char*,int); if(g_chk_frame) audio_ui_sound(name,play); }   /* audio.c */
 void chk_audio_allow(uint32_t ms){ if(ms>2000) ms=2000; __atomic_store_n(&g_audio_allow_until,plat_ns()+(u64)ms*1000000ull,__ATOMIC_RELEASE); }
 int companion_audio_allowed(void){ return g_chk_frame && plat_ns()<__atomic_load_n(&g_audio_allow_until,__ATOMIC_ACQUIRE); }            /* main.c, audio.c */
-/* dread_ui/ov.cpp, the GPU thread at each present: 1 the hold's overlay (dim, PAUSE and any note under it), 2 only the
-   note in its corner box (any-screen: a pairing code while the game runs), 0 nothing */
-int companion_overlay_on(void){ return g_overlay? 1 : __atomic_load_n(&g_ovl_has_note,__ATOMIC_ACQUIRE)? 2 : 0; }
+/* dread_ui/ov.cpp, the GPU thread at each present (companion_overlay.h) */
+enum companion_overlay companion_overlay_on(void){
+  return g_overlay? COMPANION_OVERLAY_HOLD : __atomic_load_n(&g_ovl_has_note,__ATOMIC_ACQUIRE)? COMPANION_OVERLAY_NOTE : COMPANION_OVERLAY_NONE; }
 
 /* backend_x11.c video_poll, the input thread, every controller poll: phys and the sticks as the player holds them;
    b and g* what the game gets. No module: returns at once */
