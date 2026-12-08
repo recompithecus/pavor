@@ -337,6 +337,29 @@ static void any_screen(const char *dir, const char *sock, int c) {
   cl_send(ta, "{\"type\":\"read\",\"id\":389,\"ranges\":[[1073741832,1]]}");
   CHECK(cl_until(ta, "\"id\":389") && strstr(msg, "\"ok\":true"), "the authenticated TCP client still reads");
   close(tw); close(ta);
+  puts("P4 a second pair_begin replaces the code: the old one is a bad_code, the new one pairs");
+  { char old[8] = "", fresh[8] = "";
+    do { cl_send(u, "{\"type\":\"pair_begin\",\"id\":390,\"client\":\"first\"}"); cl_until(u, "\"id\":390"); code_now(old);
+         cl_send(u, "{\"type\":\"pair_begin\",\"id\":391,\"client\":\"second\"}"); cl_until(u, "\"id\":391"); code_now(fresh); } while (!strcmp(old, fresh));
+    note_now(n, sizeof n); CHECK(strstr(n, "\nfor second") != NULL, "the note shows the second request's code and name");
+    snprintf(m, sizeof m, "{\"type\":\"pair\",\"id\":392,\"code\":\"%s\"}", old); cl_send(u, m);
+    CHECK(cl_until(u, "\"id\":392") && strstr(msg, "\"code\":\"bad_code\"") && strstr(msg, "\"tries_left\":4"), "the replaced code: bad_code, tries_left 4");
+    snprintf(m, sizeof m, "{\"type\":\"pair\",\"id\":393,\"code\":\"%s\"}", fresh); cl_send(u, m);
+    CHECK(cl_until(u, "\"id\":393") && strstr(msg, "\"ok\":true") && strstr(msg, "\"token\":"), "the new code: a token"); }
+  puts("P5 at most 32 paired devices (MAX_PAIRS): the 33rd pair answers limit");
+  { int paired = 0, listed = 0;
+    cl_send(u, "{\"type\":\"pairs\",\"id\":394}"); cl_until(u, "\"id\":394"); for (const char *q = msg; (q = strstr(q, "\"token_id\"")); q++) listed++;
+    for (int k = listed; k < 32; k++) {
+      snprintf(m, sizeof m, "{\"type\":\"pair_begin\",\"id\":%d,\"client\":\"device %d\"}", 500 + 2 * k, k); cl_send(u, m); snprintf(n, sizeof n, "\"id\":%d", 500 + 2 * k); cl_until(u, n); code_now(code);
+      snprintf(m, sizeof m, "{\"type\":\"pair\",\"id\":%d,\"code\":\"%s\"}", 501 + 2 * k, code); cl_send(u, m); snprintf(n, sizeof n, "\"id\":%d", 501 + 2 * k);
+      paired += cl_until(u, n) && strstr(msg, "\"ok\":true") != NULL; }
+    cl_send(u, "{\"type\":\"pairs\",\"id\":395}"); cl_until(u, "\"id\":395"); int now = 0; for (const char *q = msg; (q = strstr(q, "\"token_id\"")); q++) now++;
+    CHECK(listed + paired == 32 && now == 32, "pairs up to 32: all ok, pairs lists 32");
+    cl_send(u, "{\"type\":\"pair_begin\",\"id\":396,\"client\":\"one too many\"}"); cl_until(u, "\"id\":396"); code_now(code);
+    snprintf(m, sizeof m, "{\"type\":\"pair\",\"id\":397,\"code\":\"%s\"}", code); cl_send(u, m);
+    CHECK(cl_until(u, "\"id\":397") && strstr(msg, "\"code\":\"limit\"") && strstr(msg, "32 devices are paired"), "the 33rd, with the right code: limit (32 devices are paired)");
+    cl_send(u, "{\"type\":\"pairs\",\"id\":398}"); cl_until(u, "\"id\":398"); now = 0; for (const char *q = msg; (q = strstr(q, "\"token_id\"")); q++) now++;
+    CHECK(now == 32, "still 32 paired"); }
 
   puts("S1 strided: Dread's fog bytes, 195,000 cells 72 apart in 3 entries of 65,000 (max_strided_count), against xxHash's reference");
   static uint8_t want[NCELL], got[NCELL + 16]; char hash[24]; for (uint32_t k = 0; k < NCELL; k++) want[k] = (uint8_t)(k * 7 + 3);
