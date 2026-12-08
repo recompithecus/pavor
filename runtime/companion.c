@@ -136,7 +136,7 @@ int chk_guest_call(struct chk_call* k){
 
 /* ABI 3 (any-screen): the strided gather, under the memory map's lock (mem.c mem_gather) */
 int chk_guest_gather(uint64_t addr, uint32_t elem, uint64_t stride, uint32_t count, void* out){
-  if(!out || elem<1 || elem>16 || !count || stride<elem || (u64)elem*count>CHK_READ_MAX) return CHK_ERR_ARGS;
+  if(!out || elem<1 || elem>16 || !count || count>CHK_GATHER_MAX_COUNT || stride<elem || (u64)elem*count>CHK_READ_MAX) return CHK_ERR_ARGS;   /* the count bounds the lock's hold */
   u64 span=(u64)(count-1)*stride+elem;
   if(stride>CHK_READ_MAX || span>CHK_READ_MAX) return CHK_ERR_ARGS;
   if(addr>=AS_SIZE || span>AS_SIZE-addr) return CHK_ERR_UNMAPPED;

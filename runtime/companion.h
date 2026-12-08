@@ -181,8 +181,11 @@ int chk_overlay_set(const struct chk_overlay *o);
    element's end must be guest memory mapped readable, else nothing is copied (CHK_ERR_UNMAPPED). The runtime holds
    its memory-map lock while it copies, so the range cannot be unmapped meanwhile; it copies with plain loads, which
    is why it is much faster than chk_guest_read of the span (the minimap grid, 195,000 cells 72 bytes apart: about
-   0.5 ms cold on aka against 2.6 ms). elem 1..16, count >= 1, stride >= elem, the span at most CHK_READ_MAX bytes,
-   else CHK_ERR_ARGS. Any thread; only gathers made inside chk_frame are frame-consistent. */
+   0.5 ms cold on aka against 2.6 ms). elem 1..16, count 1..CHK_GATHER_MAX_COUNT, stride >= elem, the span at most
+   CHK_READ_MAX bytes, else CHK_ERR_ARGS. The count limit bounds how long one call holds the lock: 65,000 cells 72 bytes
+   apart took about 215 us median, 255 us p95 cold on aka; a module splits larger gathers. Any thread; only gathers
+   made inside chk_frame are frame-consistent. */
+#define CHK_GATHER_MAX_COUNT 65000u
 int chk_guest_gather(uint64_t addr, uint32_t elem, uint64_t stride, uint32_t count, void *out);
 
 /* ABI 3 (added with dualpause3): during a hold the game's audio stops, except voices that start within ms (at most

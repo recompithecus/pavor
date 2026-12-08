@@ -59,9 +59,9 @@
 #define AUTH_BAD_MAX 5              /* bad tokens on one TCP connection before it is closed */
 #define AUTH_WAIT_NS (10ull * 1000000000ull)    /* a TCP client that has not authenticated by then is closed */
 #define PAIR_NOTE_MAX 40            /* pair_begin's note, the code's second line */
-#define MAX_STRIDED_COUNT 65000     /* count of one strided entry (limits.max_strided_count): 100 grid rows, a gather of
-                                       about 215 us median / 255 us p95 cold on aka (Ryzen 5 7600X), so one gather holds the
-                                       runtime's memory-map lock no longer; the whole grid is 3 entries or 3 reads */
+#define MAX_STRIDED_COUNT CHK_GATHER_MAX_COUNT   /* count of one strided entry (limits.max_strided_count): the runtime's own
+                                       limit (companion.h), 65,000 = 100 grid rows, a gather of about 215 us median / 255 us
+                                       p95 cold on aka (Ryzen 5 7600X); the whole grid is 3 entries or 3 reads */
 #define STRIDED_HINT_COUNT MAX_STRIDED_COUNT   /* limits.strided_hint_count: the count a client should use per read */
 #define MAX_STRIDED_ELEM 16
 #define MAX_PAIRS 32                /* tokens in pairs.json */

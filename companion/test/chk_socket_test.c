@@ -110,7 +110,7 @@ int chk_overlay_set(const struct chk_overlay *o) {   /* as an any-screen runtime
 static void note_now(char *out, size_t cap) { pthread_mutex_lock(&ov_lk); snprintf(out, cap, "%s", ov_note); pthread_mutex_unlock(&ov_lk); }
 static int gathers;
 int chk_guest_gather(uint64_t a, uint32_t elem, uint64_t stride, uint32_t count, void *out) {   /* the whole span mapped, as the runtime */
-  if (!out || elem < 1 || elem > 16 || !count || stride < elem) return CHK_ERR_ARGS;
+  if (!out || elem < 1 || elem > 16 || !count || count > CHK_GATHER_MAX_COUNT || stride < elem) return CHK_ERR_ARGS;
   pthread_mutex_lock(&mem_lk); uint8_t *p = at(a, (count - 1) * stride + elem);
   if (p) for (uint32_t k = 0; k < count; k++) memcpy((uint8_t *)out + (size_t)k * elem, p + (size_t)k * stride, elem);
   pthread_mutex_unlock(&mem_lk); gathers++;
