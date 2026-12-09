@@ -172,11 +172,18 @@ int chk_overlay_set(const struct chk_overlay *o);
    Any thread. Without a hold it has no effect. */
 void chk_audio_allow(uint32_t ms);
 
-/* ABI 3 (added with dualpause4): one of the game's own sounds, played by the runtime during a hold (the game's sound
+/* ABI 3: one of the game's own sounds, played by the runtime during a hold (the game's sound
    system waits while held). name: a wave sound of the game's sound archive, e.g. "hud_hud_select_wav"; the runtime
    loads and decodes it from the game's files on a thread of its own the first time. play = 0 only loads it. A play
    asked when the game is not held, or more than 250 ms before the sound is loaded, is dropped. Any thread. */
 void chk_ui_sound(const char *name, int play);
+
+/* ABI 3: a short rumble pulse of the module's own on the player's controller, on top of the
+   game's rumble, also while the game is held: count pulses of on_ms (at most 500) at low/high motor amplitude 0..1,
+   gap_ms apart (count 1..4), scaled by the runtime's [Input] rumble. Returns CHK_OK when a pad with motors plays it,
+   1 when the pad has none (it is not played), 2 when [Input] rumble is 0, CHK_ERR_ARGS for bad values. Any thread.
+   The module checks the game's own rumble option itself. */
+int chk_rumble(float low, float high, uint32_t on_ms, uint32_t gap_ms, uint32_t count);
 
 #ifdef __cplusplus
 }
