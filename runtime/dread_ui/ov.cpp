@@ -367,9 +367,39 @@ static void test_window_shot() {
 // companion hold (runtime companion.c): the frame that stays on screen while a companion module holds the game, dimmed
 // a little with PAUSE in the middle. Only with a module installed; without one companion_overlay_on() is always 0
 extern "C" int companion_overlay_on(void);
+// ABI 3 (chk_overlay_set): the module may set the dim and give an image for PAUSE (say, the word in the game's own
+// font); without one, the ABI 2 look
+extern "C" void companion_overlay_look(unsigned* dim, unsigned* text, unsigned* w, unsigned* h, const unsigned char** px, float* height, unsigned* rev);
+/* The module's image goes into the font atlas as a custom rectangle, so it is drawn from the same texture as the
+   menu's text. On the AYN Thor (freedreno FD740) a separate ImGui user texture drew nothing in the whole overlay
+   pass (no dim and no image), while the atlas path (the PAUSE text) draws there. Made once per
+   ImGui context on the GPU thread; ImGui keeps the pixels when it repacks the atlas, so the UVs are read again every
+   frame. */
+static ImFontAtlasRectId g_pause_rect = ImFontAtlasRectId_Invalid; static bool g_pause_tried;
 static void draw_pause(float w, float h) {
     ImDrawList* d = ImGui::GetForegroundDrawList();
-    d->AddRectFilled(ImVec2(0, 0), ImVec2(w, h), IM_COL32(0, 0, 0, 89));   // about 35 % darker
+    unsigned dim, text, iw, ih, rev; const unsigned char* px; float ihf;
+    companion_overlay_look(&dim, &text, &iw, &ih, &px, &ihf, &rev);
+    d->AddRectFilled(ImVec2(0, 0), ImVec2(w, h), IM_COL32(0, 0, 0, dim));   // ABI 2: 89, about 35 % darker
+    ImFontAtlas* atlas = ImGui::GetIO().Fonts;
+    if (px && iw && ih && !g_pause_tried) {
+        g_pause_tried = true;   // one attempt: on failure the PAUSE text below
+        ImFontAtlasRect r;
+        if (atlas->TexData && atlas->TexData->Format == ImTextureFormat_RGBA32 && iw <= 2048 && ih <= 1024 &&
+            (g_pause_rect = atlas->AddCustomRect((int)iw, (int)ih, &r)) != ImFontAtlasRectId_Invalid) {
+            atlas->TexPixelsUseColors = true;
+            for (unsigned y = 0; y < ih; y++) memcpy(atlas->TexData->GetPixelsAt(r.x, r.y + (int)y), px + (size_t)y * iw * 4, (size_t)iw * 4);
+            ImFontAtlasTextureBlockQueueUpload(atlas, atlas->TexData, r.x, r.y, r.w, r.h);
+        } else g_pause_rect = ImFontAtlasRectId_Invalid;
+    }
+    ImFontAtlasRect r;
+    if (g_pause_rect != ImFontAtlasRectId_Invalid && atlas->GetCustomRect(g_pause_rect, &r)) {
+        float dh = ihf > 0 ? h * ihf : ih * h / 1080.0f, dw = dh * iw / ih;
+        ImVec2 p0((w - dw) * 0.5f, (h - dh) * 0.5f);
+        d->AddImage(atlas->TexRef, p0, ImVec2(p0.x + dw, p0.y + dh), r.uv0, r.uv1);
+        return;
+    }
+    if (!text) return;
     ImFont* f = g_fonts.head ? g_fonts.head : ImGui::GetFont();
     float size = std::max(24.0f, h * 0.06f), track = size * 0.18f;       // spaced capitals, Dread's menu headings
     const char* word = "PAUSE"; float tw = 0;
