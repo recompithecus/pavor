@@ -19,6 +19,7 @@
 #define _GNU_SOURCE 1
 #include "rt.h"
 #include "companion.h"
+#include "companion_overlay.h"
 
 #if defined(__linux__)
 #include <dlfcn.h>
@@ -132,25 +133,41 @@ int chk_guest_call(struct chk_call* k){
   if(!ok){ WARN("companion: guest call %llx did not return to the module\n",(unsigned long long)k->fn); return CHK_ERR_PLATFORM; }
   return CHK_OK; }
 
-/* ABI 3: the overlay's look, read by dread_ui/ov.cpp at each overlay frame (ov_look) */
+/* ABI 3: the strided gather, under the memory map's lock (mem.c mem_gather) */
+int chk_guest_gather(uint64_t addr, uint32_t elem, uint64_t stride, uint32_t count, void* out){
+  if(!out || elem<1 || elem>16 || !count || count>CHK_GATHER_MAX_COUNT || stride<elem || (u64)elem*count>CHK_READ_MAX) return CHK_ERR_ARGS;   /* the count bounds the lock's hold */
+  u64 span=(u64)(count-1)*stride+elem;
+  if(stride>CHK_READ_MAX || span>CHK_READ_MAX) return CHK_ERR_ARGS;
+  if(addr>=AS_SIZE || span>AS_SIZE-addr) return CHK_ERR_UNMAPPED;
+  return mem_gather(addr,elem,stride,count,(u8*)out)? CHK_OK : CHK_ERR_UNMAPPED; }
+
+/* ABI 3: the overlay's look, read by dread_ui/ov.cpp at each overlay frame (ov_look), the note included */
 static PMutex g_ovl_lk; static int g_ovl_init;
 static u32 g_ovl_dim=89, g_ovl_text=1, g_ovl_w, g_ovl_h, g_ovl_rev; static u8* g_ovl_px; static float g_ovl_height;
+static char g_ovl_note[CHK_OVERLAY_NOTE_MAX+1]; static volatile int g_ovl_has_note;
 int chk_overlay_set(const struct chk_overlay* o){
-  if(!o || o->struct_size<sizeof *o || o->dim>255) return CHK_ERR_ARGS;
+  if(!o || o->struct_size<offsetof(struct chk_overlay,note) || o->dim>255) return CHK_ERR_ARGS;   /* the size before note still goes */
+  int with_note= o->struct_size>=offsetof(struct chk_overlay,note)+sizeof o->note;
   if(o->w || o->h){ if(!o->rgba || !o->w || !o->h || o->w>4096 || o->h>4096 || !(o->height>=0.0f && o->height<=1.0f)) return CHK_ERR_ARGS; }
   if(!__atomic_exchange_n(&g_ovl_init,1,__ATOMIC_ACQ_REL)) pm_init(&g_ovl_lk);
   u8* px=NULL; if(o->w && !g_ovl_px){ px=malloc((size_t)o->w*o->h*4); if(!px) return CHK_ERR_ARGS; memcpy(px,o->rgba,(size_t)o->w*o->h*4); }
   pm_lock(&g_ovl_lk);
+  int had_note=g_ovl_has_note;
   g_ovl_dim=o->dim; g_ovl_text=!!o->text;
   if(px){ g_ovl_px=px; g_ovl_w=o->w; g_ovl_h=o->h; g_ovl_height=o->height; }
+  if(with_note){ snprintf(g_ovl_note,sizeof g_ovl_note,"%s",o->note? o->note : ""); __atomic_store_n(&g_ovl_has_note,g_ovl_note[0]!=0,__ATOMIC_RELEASE); }
   g_ovl_rev++;
   pm_unlock(&g_ovl_lk);
-  LOG("companion: overlay dim %u/255, %s\n",o->dim,g_ovl_px? "an image" : o->text? "the PAUSE text" : "no text");
-  return CHK_OK; }
-/* ov.cpp: the look now. The image's pixels stay valid for the process once set */
-void companion_overlay_look(u32* dim, u32* text, u32* w, u32* h, const u8** px, float* height, u32* rev){
+  if(with_note && (had_note || g_ovl_has_note)) LOG("companion: overlay note %s\n",g_ovl_has_note? "shown" : "cleared");   /* never the note's text: it may be a pairing code */
+  else LOG("companion: overlay dim %u/255, %s\n",o->dim,g_ovl_px? "an image" : o->text? "the PAUSE text" : "no text");
+  return with_note? CHK_OVERLAY_NOTE : CHK_OK; }
+/* ov.cpp: the look now. The image's pixels stay valid for the process once set; note (cap bytes) is copied */
+void companion_overlay_look(u32* dim, u32* text, u32* w, u32* h, const u8** px, float* height, u32* rev, char* note, u32 cap){
+  if(cap) note[0]=0;
   if(!g_ovl_init){ *dim=89; *text=1; *w=*h=0; *px=NULL; *height=0; *rev=0; return; }
-  pm_lock(&g_ovl_lk); *dim=g_ovl_dim; *text=g_ovl_text; *w=g_ovl_w; *h=g_ovl_h; *px=g_ovl_px; *height=g_ovl_height; *rev=g_ovl_rev; pm_unlock(&g_ovl_lk); }
+  pm_lock(&g_ovl_lk); *dim=g_ovl_dim; *text=g_ovl_text; *w=g_ovl_w; *h=g_ovl_h; *px=g_ovl_px; *height=g_ovl_height; *rev=g_ovl_rev;
+  if(cap) snprintf(note,cap,"%s",g_ovl_note);
+  pm_unlock(&g_ovl_lk); }
 
 static void info_fill(void){
   struct chk_runtime_info* r=&g_chk_info; memset(r,0,sizeof *r);
@@ -247,7 +264,9 @@ int chk_hook(uint64_t pc, ChkHookCb cb, void* ctx){
 void chk_ui_sound(const char* name, int play){ extern void audio_ui_sound(const char*,int); if(g_chk_frame) audio_ui_sound(name,play); }   /* audio.c */
 void chk_audio_allow(uint32_t ms){ if(ms>2000) ms=2000; __atomic_store_n(&g_audio_allow_until,plat_ns()+(u64)ms*1000000ull,__ATOMIC_RELEASE); }
 int companion_audio_allowed(void){ return g_chk_frame && plat_ns()<__atomic_load_n(&g_audio_allow_until,__ATOMIC_ACQUIRE); }            /* main.c, audio.c */
-int companion_overlay_on(void){ return g_overlay; }   /* dread_ui/ov.cpp, the GPU thread at each present */
+/* dread_ui/ov.cpp, the GPU thread at each present (companion_overlay.h) */
+enum companion_overlay companion_overlay_on(void){
+  return g_overlay? COMPANION_OVERLAY_HOLD : __atomic_load_n(&g_ovl_has_note,__ATOMIC_ACQUIRE)? COMPANION_OVERLAY_NOTE : COMPANION_OVERLAY_NONE; }
 
 /* backend_x11.c video_poll, the input thread, every controller poll: phys and the sticks as the player holds them;
    b and g* what the game gets. No module: returns at once */
@@ -274,8 +293,11 @@ static void companion_hold(struct chk_frame_info* i){
   extern void guest_clock_hold(int); extern volatile int g_quit;
   u64 t0=plat_ns(); guest_clock_hold(1); __atomic_store_n(&g_held,1,__ATOMIC_RELEASE);
   LOG("companion: game held at frame %llu\n",(unsigned long long)i->frame);
-  u64 next=t0;
+  u64 next=t0; u32 rev=__atomic_load_n(&g_ovl_rev,__ATOMIC_ACQUIRE);
   while(__atomic_load_n(&g_hold_req,__ATOMIC_ACQUIRE) && !g_quit){
+    /* the overlay's look changed during the hold (a pairing code shown or cleared): the held frame again,
+       with it (main.c vi_represent; nothing else presents while held) */
+    { u32 r=__atomic_load_n(&g_ovl_rev,__ATOMIC_ACQUIRE); if(r!=rev){ rev=r; extern void vi_represent(void); vi_represent(); } }
     next+=16666667ull; u64 now=plat_ns();
     while(now<next && __atomic_load_n(&g_hold_req,__ATOMIC_ACQUIRE) && !g_quit){ u64 d=next-now; plat_sleep_ns((i64)(d>2000000ull? 2000000ull : d)); now=plat_ns(); }
     if(now-next>100000000ull) next=now;

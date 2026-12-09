@@ -84,6 +84,26 @@ void mem_query(u64 a, MemBlock* o){
   o->addr=lo; o->size=hi-lo; o->state=MS_FREE; o->perm=0; o->attr=o->ipc=o->dev=0;
   pm_unlock(&g_memlock); }
 
+/* The companion's strided gather (companion.c chk_guest_gather): every byte of [a, a + (count-1)*stride + elem) in
+   readable mapped blocks, then plain loads, all under the lock, so no unmap (which decommits under this lock) can
+   happen meanwhile. 1 = copied, 0 = some byte is not mapped readable (nothing copied). */
+int mem_gather(u64 a, u32 elem, u64 stride, u32 count, u8* out){
+  u64 end=a+(u64)(count-1)*stride+elem;
+  pm_lock(&g_memlock);
+  for(u64 p=a; p<end;){ int found=0;
+    for(int i=0;i<nblk;i++){ MemBlock* b=&blk[i];
+      if(b->addr<=p && p<b->addr+b->size){ if(b->state==MS_FREE || b->state==MS_INACCESSIBLE || !(b->perm&PERM_R)){ pm_unlock(&g_memlock); return 0; }
+        p=b->addr+b->size; found=1; break; } }
+    if(!found){ pm_unlock(&g_memlock); return 0; } }
+  const u8* s=GP(a);
+  switch(elem){
+  case 1: for(u32 k=0;k<count;k++) out[k]=s[(u64)k*stride]; break;
+  case 2: for(u32 k=0;k<count;k++) memcpy(out+(u64)k*2,s+(u64)k*stride,2); break;
+  case 4: for(u32 k=0;k<count;k++) memcpy(out+(u64)k*4,s+(u64)k*stride,4); break;
+  case 8: for(u32 k=0;k<count;k++) memcpy(out+(u64)k*8,s+(u64)k*stride,8); break;
+  default: for(u32 k=0;k<count;k++) memcpy(out+(u64)k*elem,s+(u64)k*stride,elem); break; }
+  pm_unlock(&g_memlock); return 1; }
+
 u64 mem_find_free(u64 lo, u64 hi, u64 size, u64 align){
   if(!align) align=0x1000;
   pm_lock(&g_memlock);

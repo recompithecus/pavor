@@ -100,6 +100,7 @@ int  mem_map(u64 addr, u64 size, u32 state, u32 perm);           /* 0 ok */
 int  mem_unmap(u64 addr, u64 size);
 int  mem_is_free(u64 addr, u64 size);
 void mem_query(u64 addr, MemBlock* out);
+int  mem_gather(u64 addr, u32 elem, u64 stride, u32 count, u8* out);   /* companion: 1 copied, 0 not mapped readable */
 int  mem_set_state(u64 addr, u64 size, u32 state, u32 perm);
 int  mem_set_attr(u64 addr, u64 size, u32 mask, u32 attr);
 u64  mem_find_free(u64 lo, u64 hi, u64 size, u64 align);

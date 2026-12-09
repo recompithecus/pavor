@@ -26,6 +26,7 @@
 #include "imgui_internal.h"
 #include "imgui_impl_opengl3.h"
 #include "ui.h"
+#include "../companion_overlay.h"   // companion_overlay_on, companion_overlay_look
 extern "C" { int cheats_count(void); const char* cheats_name(int); int cheats_is_on(int); int cheats_is_master(int); int cheats_is_builtin(int); int cheats_kind(int); void cheats_set(int, int); }   // runtime cheats.c
 #ifdef _WIN32
 extern "C" int backend_gpu_amd(void);   // backend_win32.c
@@ -365,11 +366,39 @@ static void test_window_shot() {
 }
 
 // companion hold (runtime companion.c): the frame that stays on screen while a companion module holds the game, dimmed
-// a little with PAUSE in the middle. Only with a module installed; without one companion_overlay_on() is always 0
-extern "C" int companion_overlay_on(void);
+// a little with PAUSE in the middle. Only with a module installed; without one companion_overlay_on() is always NONE
 // ABI 3 (chk_overlay_set): the module may set the dim and give an image for PAUSE (say, the word in the game's own
 // font); without one, the ABI 2 look
-extern "C" void companion_overlay_look(unsigned* dim, unsigned* text, unsigned* w, unsigned* h, const unsigned char** px, float* height, unsigned* rev);
+/* The module's note (a pairing code), in the menu's font, so from the font atlas like the PAUSE text (a texture
+   of its own drew nothing on the AYN Thor's freedreno). Lines centred at cx from top y; returns the bottom.
+   box: a dark rounded box behind them (the corner form, over a running game) */
+static float draw_note(ImDrawList* d, const char* note, float cx, float y, float size, bool box, float* width = nullptr) {
+    ImFont* f = g_fonts.head ? g_fonts.head : ImGui::GetFont();
+    const char* lines[8]; const char* ends[8]; int n = 0; float tw = 0;
+    for (const char* p = note; *p && n < 8;) { const char* e = strchr(p, '\n'); if (!e) e = p + strlen(p);
+        lines[n] = p; ends[n] = e; tw = std::max(tw, f->CalcTextSizeA(size, FLT_MAX, 0, p, e).x); n++; p = *e ? e + 1 : e; }
+    float lh = size * 1.25f, pad = size * 0.6f;
+    if (width) { *width = tw + 2 * pad; return y + n * lh + 2 * pad; }
+    if (box) d->AddRectFilled(ImVec2(cx - tw * 0.5f - pad, y), ImVec2(cx + tw * 0.5f + pad, y + n * lh + 2 * pad), IM_COL32(0, 0, 0, 200), size * 0.35f);
+    float ty = y + (box ? pad : 0);
+    for (int i = 0; i < n; i++) {
+        float lw = f->CalcTextSizeA(size, FLT_MAX, 0, lines[i], ends[i]).x, x = cx - lw * 0.5f;
+        d->AddText(f, size, ImVec2(x + size * 0.04f, ty + size * 0.04f), IM_COL32(0, 0, 0, 140), lines[i], ends[i]);   // soft shadow
+        d->AddText(f, size, ImVec2(x, ty), IM_COL32(235, 240, 245, 255), lines[i], ends[i]);
+        ty += lh;
+    }
+    return ty + (box ? pad : 0);
+}
+// the note alone, bottom-right, while the game runs (COMPANION_OVERLAY_NOTE), and over the in-game menu
+static void draw_note_corner(float w, float h) {
+    unsigned dim, text, iw, ih, rev; const unsigned char* px; float ihf; char note[192];
+    companion_overlay_look(&dim, &text, &iw, &ih, &px, &ihf, &rev, note, sizeof note);
+    if (!note[0]) return;
+    ImDrawList* d = ImGui::GetForegroundDrawList();
+    float size = std::max(18.0f, h * 0.035f), margin = h * 0.03f, bw = 0;
+    float bh = draw_note(d, note, 0, 0, size, true, &bw);
+    draw_note(d, note, w - margin - bw * 0.5f, h - margin - bh, size, true);
+}
 /* The module's image goes into the font atlas as a custom rectangle, so it is drawn from the same texture as the
    menu's text. On the AYN Thor (freedreno FD740) a separate ImGui user texture drew nothing in the whole overlay
    pass (no dim and no image), while the atlas path (the PAUSE text) draws there. Made once per
@@ -378,9 +407,10 @@ extern "C" void companion_overlay_look(unsigned* dim, unsigned* text, unsigned* 
 static ImFontAtlasRectId g_pause_rect = ImFontAtlasRectId_Invalid; static bool g_pause_tried;
 static void draw_pause(float w, float h) {
     ImDrawList* d = ImGui::GetForegroundDrawList();
-    unsigned dim, text, iw, ih, rev; const unsigned char* px; float ihf;
-    companion_overlay_look(&dim, &text, &iw, &ih, &px, &ihf, &rev);
+    unsigned dim, text, iw, ih, rev; const unsigned char* px; float ihf; char note[192];
+    companion_overlay_look(&dim, &text, &iw, &ih, &px, &ihf, &rev, note, sizeof note);
     d->AddRectFilled(ImVec2(0, 0), ImVec2(w, h), IM_COL32(0, 0, 0, dim));   // ABI 2: 89, about 35 % darker
+    float note_size = std::max(20.0f, h * 0.04f);
     ImFontAtlas* atlas = ImGui::GetIO().Fonts;
     if (px && iw && ih && !g_pause_tried) {
         g_pause_tried = true;   // one attempt: on failure the PAUSE text below
@@ -397,9 +427,10 @@ static void draw_pause(float w, float h) {
         float dh = ihf > 0 ? h * ihf : ih * h / 1080.0f, dw = dh * iw / ih;
         ImVec2 p0((w - dw) * 0.5f, (h - dh) * 0.5f);
         d->AddImage(atlas->TexRef, p0, ImVec2(p0.x + dw, p0.y + dh), r.uv0, r.uv1);
+        if (note[0]) draw_note(d, note, w * 0.5f, p0.y + dh + note_size, note_size, false);
         return;
     }
-    if (!text) return;
+    if (!text) { if (note[0]) draw_note(d, note, w * 0.5f, h * 0.5f + note_size, note_size, false); return; }
     ImFont* f = g_fonts.head ? g_fonts.head : ImGui::GetFont();
     float size = std::max(24.0f, h * 0.06f), track = size * 0.18f;       // spaced capitals, Dread's menu headings
     const char* word = "PAUSE"; float tw = 0;
@@ -410,6 +441,7 @@ static void draw_pause(float w, float h) {
         d->AddText(f, size, ImVec2(x, y), IM_COL32(235, 240, 245, 255), c, c + 1);
         x += f->CalcTextSizeA(size, FLT_MAX, 0, c, c + 1).x + track;
     }
+    if (note[0]) draw_note(d, note, w * 0.5f, y + size * 1.4f, note_size, false);
 }
 
 /* one menu frame up to ImGui::Render, for either renderer: false = closed (nothing to draw). vk: native Vulkan draws
@@ -424,7 +456,7 @@ static bool ov_begin(int w, int h, bool vk) {
         if (open && g_vals.empty()) g_vals = g_q.vals;
     }
     static bool was_open;
-    if (!open) { if (was_open) { was_open = false; g_vals.clear(); g_rev.active = false; g_quit_confirm = false; } if (!companion_overlay_on()) return false; }
+    if (!open) { if (was_open) { was_open = false; g_vals.clear(); g_rev.active = false; g_quit_confirm = false; } if (companion_overlay_on() == COMPANION_OVERLAY_NONE) return false; }
     if (open && !was_open) { was_open = true; g_t_open = ImGui::GetCurrentContext() ? ImGui::GetTime() : 0; g_tab_changed = true; { Lock k; g_vals = g_q.vals; }
         { static const char* t = getenv("SWR_TEST_OV_TAB"); if (t && *t) g_tab = atoi(t) % NTABS; }   // test only: open on that tab
         // #78: the key-up of the Esc that closed the menu last time never reached it (closed menus get no keys), so ImGui
@@ -461,7 +493,9 @@ static bool ov_begin(int w, int h, bool vk) {
     float sc = std::max(std::min(0.85f, w / 1500.0f), std::max(0.55f, std::min(2.2f, std::min(h / 1080.0f, w / 1700.0f))));   /* 720p: readable (#48) */ if (fabsf(sc - g_scale) > 0.01f) apply_style(sc);
     if (!vk) ImGui_ImplOpenGL3_NewFrame();
     ImGui::NewFrame();
-    if (!open) { draw_pause((float)w, (float)h); ImGui::Render(); return true; }   // the companion hold's overlay only
+    if (!open) {   // the companion's overlay only: the hold's (dim, PAUSE, a note under it), or a note in its corner
+        if (companion_overlay_on() == COMPANION_OVERLAY_HOLD) draw_pause((float)w, (float)h); else draw_note_corner((float)w, (float)h);
+        ImGui::Render(); return true; }
     nav_frame_begin();
     g_row.pad_left = left || ImGui::IsKeyPressed(ImGuiKey_LeftArrow); g_row.pad_right = right || ImGui::IsKeyPressed(ImGuiKey_RightArrow); g_row.confirm = act[NAV_CONFIRM];
     g_row.accel = (left || right) ? nav_accel(rep) : 1;
@@ -472,6 +506,7 @@ static bool ov_begin(int w, int h, bool vk) {
     if (act[NAV_PREV] || ImGui::IsKeyPressed(ImGuiKey_PageUp)) { g_tab = (g_tab + NTABS - 1) % NTABS; g_tab_changed = true; }
     if (act[NAV_NEXT] || ImGui::IsKeyPressed(ImGuiKey_PageDown)) { g_tab = (g_tab + 1) % NTABS; g_tab_changed = true; }
     draw_menu((float)w, (float)h, ImGui::GetTime());
+    if (companion_overlay_on() == COMPANION_OVERLAY_NOTE) draw_note_corner((float)w, (float)h);   // a pairing code stays readable over the menu
     if (!g_rev.active) nav_after(down ? 1 : up ? -1 : 0, left, right, page);   // the controller (keyboard arrows use ImGui's own nav)
     ImGui::Render();
     return true;
@@ -549,7 +584,7 @@ void vk_textures(ImDrawData* dd) {
 
 /* the renderer's GPU thread, once per present: 1 = the menu is open and f says what to draw */
 extern "C" int ov_vk_frame(OvVkFrame* f) {
-    if (!g_q.open && !g_ready && !companion_overlay_on()) return 0;
+    if (!g_q.open && !g_ready && companion_overlay_on() == COMPANION_OVERLAY_NONE) return 0;
     int w = 1, h = 1; backend_window_size(&w, &h);
     if (!ov_begin(w, h, true)) return 0;
     ImDrawData* dd = ImGui::GetDrawData();
