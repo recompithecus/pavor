@@ -37,7 +37,7 @@ typedef struct {
   ABuffer q[8];int nq;double position,played_fraction;u64 played;u32 consumed;
   u8 submitted[4],was_playing,format_warned; i16 h1[AC],h2[AC];
   float filter[AC][2][4];
-  float hist[AC][4]; float vol_prev; u8 vol_ok;   /* last 4 source samples before q[0] (resampler taps); volume of the last frame (ramp) */
+  float hist[AC][4]; float vol_prev; u8 vol_ok, hold_ok;   /* hold_ok: started during a companion hold, inside a module's allow window: it plays */   /* last 4 source samples before q[0] (resampler taps); volume of the last frame (ramp) */
 } AVoice;
 typedef struct {u8 valid,used,gprev_ok;u32 count,dest;float volume,matrix[24][24],gprev[24][24];} AMix;
 /* I3DL2 reverb (effect type 5). Dread runs one in place on buffers 6-11 of its 24-buffer submix with a dry gain of
@@ -59,6 +59,7 @@ typedef struct {
   float *samples;u8 sink_inputs[AC];u32 sink_count;u64 ticks;int logged_voice,logged_routes;
   float downmix[4];AEffect effect[AE];u32 effect_count;
   u8 hold_quiet;   /* companion hold: 1 = faded out */
+  float hold_gain; u8 hold_gain_ok;   /* the output gain at the end of the last chunk (companion hold) */
 } ARenderer;
 static void atrace_voice(const char*event,u32 id,AVoice*v,const u8*vi,const u8*wb){
   static int checked;static FILE*f;if(!checked){checked=1;const char*p=getenv("SWR_AUDIO_VOICE_CSV");if(p&&*p){f=fopen(p,"w");if(f)fprintf(f,"ns,event,id,played,consumed,queued,state,rate,format,address,bytes,start,end,loop,eos,context,context_bytes,first16\n");}}
@@ -659,6 +660,115 @@ static void at_build(void*arg){
   free(head);free(locs);free(warc);at_list_free(&snd);at_list_free(&streams);at_list_free(&groups);
   pm_lock(&g_at_lock);g_at_pub=t;g_at_done=1;pm_unlock(&g_at_lock);
 }
+/* Companion UI sounds (chk_ui_sound, companion.c): while a companion module holds the game, the game's sound system
+   does not run (no voice starts during a hold), so the runtime plays the game's own UI sounds itself, and only then.
+   A name is a wave sound of the sound archive (system/snd/sm_sounddefinitions_packed.bfsar), the wave file's path with
+   '/' and '.' as '_' (hud/hud_select.wav -> hud_hud_select_wav). Its wave is found as at_build finds wave sounds (FWSD
+   -> wave id table -> FWAR in packs/sounds/X.bfgrp or the archive's FILE section -> FWAV), decoded once (DSP ADPCM or
+   PCM16) on a loader thread, kept, and mixed into the otherwise silent output of the hold at the game's [Audio] volume
+   and effects volume. Nothing is written anywhere: the samples stay in memory. */
+#define UI_SLOTS 24
+typedef struct { char name[64]; float* pcm; u32 frames, rate; u8 ch; volatile int state; } UiSnd;   /* state: 0 free, 1 loading, 2 ready, 3 failed */
+static UiSnd g_ui[UI_SLOTS]; static PMutex g_ui_lk;
+static struct { int slot; double pos; u64 asked_ns; int on; } g_ui_play[6];   /* audio thread after the hand-over */
+static volatile int g_ui_pend[8]; static volatile u64 g_ui_pend_ns[8]; static volatile u32 g_ui_pend_w, g_ui_pend_r;   /* asked plays: any thread -> audio */
+static int ui_decode(const AtF*f,u64 base,UiSnd*u){   /* the FWAV at `base` of f: 1 = u->pcm filled */
+  u64 at,size,dat,dsize;if(!at_section(f,base,0x7000,&at,&size)||!at_section(f,base,0x7001,&dat,&dsize))return 0;
+  u8*d=at_read(f,at,size);if(!d)return 0;AtB b={d,size};int ok=0;
+  u32 enc=b.n>8?b.p[8]:9,rate=atb32(b,8+4),frames=atb32(b,8+0xC);i64 tab=0x8+0x14;u32 nch=atb_count(b,tab);
+  if((enc==1||enc==2)&&rate&&rate<=192000&&frames&&frames<=48000*20&&nch&&nch<=2){
+    float*pcm=calloc((size_t)frames*nch,sizeof(float));ok=pcm!=NULL;
+    for(u32 c=0;ok&&c<nch;c++){i64 ch=atb_item(b,tab,c);if(ch<0||(u64)ch+16>b.n||!atb16(b,(u64)ch)){ok=0;break;}   /* {sample data ref (DATA body), ADPCM info ref} */
+      i32 soff=ai32(b.p+ch+4);u64 bytes=enc==2?((u64)frames+13)/14*8:(u64)frames*2;
+      if(soff<0||8+(u64)soff+bytes>dsize){ok=0;break;}
+      u8*raw=at_read(f,dat+8+(u64)soff,bytes);if(!raw){ok=0;break;}
+      if(enc==1){for(u32 k=0;k<frames;k++)pcm[(size_t)k*nch+c]=(i16)(raw[k*2]|raw[k*2+1]<<8)/32768.f;}
+      else{i64 ai=atb_ref(b,(u64)ch+8,(u64)ch);if(ai<0||(u64)ai+0x26>b.n){free(raw);ok=0;break;}
+        i16 coef[16];for(int k=0;k<16;k++)coef[k]=(i16)atb16(b,(u64)ai+k*2);i16 h1=(i16)atb16(b,(u64)ai+0x22),h2=(i16)atb16(b,(u64)ai+0x24);
+        for(u32 k=0;k<frames;k++)pcm[(size_t)k*nch+c]=adpcm_sample(raw,k,coef,&h1,&h2)/32768.f;}
+      free(raw);}
+    if(ok){u->pcm=pcm;u->frames=frames;u->rate=rate;u->ch=(u8)nch;}else free(pcm);}
+  free(d);return ok;}
+/* the loader thread: reads the archive's tables once, then resolves and decodes every slot still loading */
+static volatile int g_ui_loader;   /* 1 while a loader thread runs */
+static int ui_resolve(AtB b,i64 strtab,i64 sounds,u32 nstr,const AtLoc*locs,u32 nfiles,const AtLoc*warc,u32 nwarc,UiSnd*u,const char**why){
+  size_t L=strlen(u->name);i64 found=-1;
+  for(u32 i=0;i<atb_count(b,sounds)&&found<0;i++){i64 s=atb_item(b,sounds,i);if(s<0)continue;
+    u32 kind=atb16(b,(u64)s+12),flags=atb32(b,(u64)s+0x14),si=atb32(b,(u64)s+0x18);if(!(flags&1)||si>=nstr||kind!=0x2202)continue;
+    u64 e=(u64)strtab+4+(u64)si*12;i32 so=(i32)atb32(b,e+4);u32 sl=atb32(b,e+8);
+    if(so>=0&&(u64)strtab+(u64)so+sl<=b.n&&(sl==L||(sl==L+1&&!b.p[strtab+so+L]))&&!memcmp(b.p+strtab+so,u->name,L))found=s;}
+  if(found<0){*why="no wave sound of that name";return 0;}
+  u32 fid=atb32(b,(u64)found);i64 det=atb_ref(b,(u64)found+12,(u64)found);u32 index=det<0?~0u:atb32(b,(u64)det);
+  const AtLoc*loc=fid<nfiles?&locs[fid]:NULL;u64 at,size;
+  if(!loc||!loc->f||!at_section(loc->f,loc->off,0x6800,&at,&size)){*why="no FWSD";return 0;}
+  u8*d=at_read(loc->f,at,size);if(!d){*why="FWSD not readable";return 0;}
+  AtB fb={d,size};int ok=0;i64 idt=atb_ref(fb,8,8),dtab=atb_ref(fb,16,8),wsd=atb_item(fb,dtab,index),nt=wsd<0?-1:atb_ref(fb,(u64)wsd+16,(u64)wsd);
+  u32 nid=idt<0?0:atb32(fb,(u64)idt);i64 note=atb_count(fb,nt)?atb_item(fb,nt,0):-1;u32 x=note<0?~0u:atb32(fb,(u64)note);
+  if(x>=nid||(u64)idt+4+(u64)x*8+8>fb.n)*why="no note";
+  else{u32 wa=atb32(fb,(u64)idt+4+(u64)x*8)&0xFFFFFF,wi=atb32(fb,(u64)idt+8+(u64)x*8);const AtLoc*w=wa<nwarc?&warc[wa]:NULL;
+    u64 wat,wsz,fat,fsize;u8 e[12];
+    if(!w||!w->f||!at_section(w->f,w->off,0x6800,&wat,&wsz)||!at_section(w->f,w->off,0x6801,&fat,&fsize)||8+4+(u64)wi*12+12>wsz||romfs_read(w->f->off+wat+8+4+(u64)wi*12,e,12))*why="no wave archive entry";
+    else{i32 o=ai32(e+4);if(o<0||(u64)o>=fsize)*why="bad wave offset";else if(!ui_decode(w->f,fat+8+(u64)o,u))*why="wave not decodable (PCM16 or DSP ADPCM, 1-2 channels)";else ok=1;}}
+  free(d);return ok;}
+static void ui_loader(void*arg){
+  (void)arg;u64 t0=plat_ns();AtList snd={0},groups={0};u8*head=NULL;const char*why=NULL;AtLoc*locs=NULL,*warc=NULL;
+  snd.prefix="/system/snd/";groups.prefix="/packs/sounds/";
+  if(romfs_list("/system/snd/",at_list_add,&snd)<0||romfs_list("/packs/sounds/",at_list_add,&groups)<0)why="no RomFS file table";
+  AtF*sar=why?NULL:at_find(&snd,"/system/snd/sm_sounddefinitions_packed.bfsar");if(!why&&!sar)why="no sound archive";
+  u64 strg=0,ssz=0,info=0,isz=0,fsec=0,fsz=0;
+  if(!why&&(!at_section(sar,0,0x2000,&strg,&ssz)||!at_section(sar,0,0x2001,&info,&isz)||!at_section(sar,0,0x2002,&fsec,&fsz)))why="unexpected archive header";
+  u64 lo=strg<info?strg:info,hi=strg+ssz>info+isz?strg+ssz:info+isz;
+  if(!why&&!(head=at_read(sar,lo,hi-lo)))why="archive not readable";
+  AtB b={head,head?hi-lo:0};i64 strtab=-1,sounds=-1,ftab=-1,wtab=-1;u32 nstr=0,nfiles=0,nwarc=0;
+  if(!why){u64 sb=strg-lo+8,ib=info-lo+8;strtab=atb_ref(b,sb,sb);
+    for(int k=0;k<8;k++){u32 ty=atb16(b,ib+k*8);i64 r=atb_ref(b,ib+k*8,ib);if(ty==0x2100)sounds=r;else if(ty==0x2106)ftab=r;else if(ty==0x2103)wtab=r;}
+    nstr=atb_count(b,strtab);nfiles=atb_count(b,ftab);nwarc=atb_count(b,wtab);
+    locs=calloc(nfiles+1,sizeof *locs);warc=calloc(nwarc+1,sizeof *warc);if(!locs||!warc)why="out of memory";}
+  if(!why){
+    for(u32 i=0;i<nfiles;i++){i64 fi=atb_item(b,ftab,i);if(fi<0||atb16(b,(u64)fi)!=0x220C)continue;i64 l=atb_ref(b,(u64)fi,(u64)fi);if(l<0)continue;
+      i32 o=(i32)atb32(b,(u64)l+4);u32 sz=atb32(b,(u64)l+8);if(o<0||!sz||(u64)o+sz>fsz)continue;locs[i].f=sar;locs[i].off=fsec+8+(u64)o;locs[i].size=sz;}
+    for(int g=0;g<groups.n;g++){const AtF*gf=&groups.f[g];u64 at,size,fat,fsize;size_t GL=strlen(gf->name);
+      if(GL<6||strcmp(gf->name+GL-6,".bfgrp")||!at_section(gf,0,0x7800,&at,&size)||!at_section(gf,0,0x7801,&fat,&fsize))continue;
+      u8*d=at_read(gf,at,size);if(!d)continue;AtB gb={d,size};
+      for(u32 k=0;k<atb_count(gb,8);k++){u64 e=8+4+(u64)k*8;i32 eo=(i32)atb32(gb,e+4);if(eo<0||8+(u64)eo+16>gb.n)continue;
+        u64 x=8+(u64)eo;u32 fid=atb32(gb,x);i32 o=(i32)atb32(gb,x+8);u32 sz=atb32(gb,x+12);
+        if(fid<nfiles&&!locs[fid].f&&o>=0&&sz&&(u64)o+sz<=fsize-8){locs[fid].f=gf;locs[fid].off=fat+8+(u64)o;locs[fid].size=sz;}}
+      free(d);}
+    for(u32 i=0;i<nwarc;i++){i64 w=atb_item(b,wtab,i);u32 fid=w<0?~0u:atb32(b,(u64)w);if(fid<nfiles)warc[i]=locs[fid];}}
+  for(;;){   /* every slot still loading, until none is left */
+    UiSnd*u=NULL;pm_lock(&g_ui_lk);for(int i=0;i<UI_SLOTS&&!u;i++)if(g_ui[i].state==1)u=&g_ui[i];if(!u)__atomic_store_n(&g_ui_loader,0,__ATOMIC_RELEASE);pm_unlock(&g_ui_lk);
+    if(!u)break;
+    const char*w2=why;int ok=!why&&ui_resolve(b,strtab,sounds,nstr,locs,nfiles,warc,nwarc,u,&w2);
+    if(ok)LOG("companion: UI sound %s: %u frames at %u Hz, %u channels (%.0f ms since the loader started)\n",u->name,u->frames,u->rate,u->ch,(plat_ns()-t0)/1e6);
+    else WARN("companion: UI sound %s: %s\n",u->name,w2?w2:"failed");
+    __atomic_store_n(&u->state,ok?2:3,__ATOMIC_RELEASE);}
+  free(head);free(locs);free(warc);at_list_free(&snd);at_list_free(&groups);}
+__attribute__((constructor)) static void ui_init(void){ pm_init(&g_ui_lk); }
+/* companion.c chk_ui_sound: play = 0 loads only */
+void audio_ui_sound(const char*name,int play){
+  if(!name||!*name||strlen(name)>=64)return;
+  pm_lock(&g_ui_lk);int slot=-1,spawn=0;
+  for(int i=0;i<UI_SLOTS&&slot<0;i++)if(g_ui[i].state&&!strcmp(g_ui[i].name,name))slot=i;
+  if(slot<0)for(int i=0;i<UI_SLOTS&&slot<0;i++)if(!g_ui[i].state){slot=i;snprintf(g_ui[i].name,sizeof g_ui[i].name,"%s",name);g_ui[i].state=1;
+    if(!g_ui_loader){g_ui_loader=1;spawn=1;}}
+  if(slot>=0&&play){u32 w=g_ui_pend_w;if(w-g_ui_pend_r<8){g_ui_pend[w&7]=slot;g_ui_pend_ns[w&7]=plat_ns();__atomic_store_n(&g_ui_pend_w,w+1,__ATOMIC_RELEASE);}}
+  pm_unlock(&g_ui_lk);
+  if(spawn&&plat_thread(ui_loader,NULL,256*1024)){WARN("companion: UI sounds: no loader thread\n");pm_lock(&g_ui_lk);g_ui_loader=0;for(int i=0;i<UI_SLOTS;i++)if(g_ui[i].state==1)g_ui[i].state=3;pm_unlock(&g_ui_lk);}}
+/* the audio thread, once per output chunk: hand asked plays over (only during a hold; a sound still loading may
+   start up to 250 ms after it was asked, later ones are dropped), mix the playing ones into out */
+static void ui_mix(float*out,int quiet,float gain){
+  u64 now=plat_ns();
+  while(g_ui_pend_r!=__atomic_load_n(&g_ui_pend_w,__ATOMIC_ACQUIRE)){u32 r=g_ui_pend_r;int slot=g_ui_pend[r&7];u64 t=g_ui_pend_ns[r&7];
+    int st=__atomic_load_n(&g_ui[slot].state,__ATOMIC_ACQUIRE);
+    if(st==1&&now-t<250000000ull&&quiet)break;   /* still loading: try again next chunk */
+    g_ui_pend_r=r+1;
+    if(st==2&&quiet)for(int k=0;k<6;k++)if(!g_ui_play[k].on){g_ui_play[k].on=1;g_ui_play[k].slot=slot;g_ui_play[k].pos=0;break;}}
+  for(int k=0;k<6;k++){if(!g_ui_play[k].on)continue;   /* one that started in the hold plays to its end */
+    UiSnd*u=&g_ui[g_ui_play[k].slot];double step=(double)u->rate/48000.0,pos=g_ui_play[k].pos;
+    for(int n=0;n<AF;n++){u32 i=(u32)pos;if(i+1>=u->frames){g_ui_play[k].on=0;break;}float f=(float)(pos-i);
+      for(int ch=0;ch<2;ch++){int c=u->ch==2?ch:0;float a=u->pcm[(size_t)i*u->ch+c],b2=u->pcm[(size_t)(i+1)*u->ch+c];out[n*2+ch]+=(a+(b2-a)*f)*gain;}
+      pos+=step;}
+    g_ui_play[k].pos=pos;}}
 /* once per audio frame: the table when a type's volume is not 100, else NULL (the mix as before) */
 static float g_at_gain[AT_N];static int g_at_trace=-1;static double g_at_energy[AT_N];   /* SWR_AUDIO_TYPE_TRACE: each type's output */
 static const AtSlot*at_frame(void){
@@ -677,15 +787,20 @@ static int at_voice_type(const AtSlot*t,const u8*vi){
 void audio_render(SvcObj*o,const u32*ih,const u8*input,u64 size,const u8*voices,u32 count,u8*status){
   audio_eos_env();
   if(!o->u[4]){ARenderer*r=calloc(1,sizeof *r);if(!r)return;r->voices=calloc(AV,sizeof(AVoice));r->samples=calloc(AM*24*AF,sizeof(float));if(!r->voices||!r->samples){free(r->voices);free(r->samples);free(r);return;}o->u[4]=(u64)(size_t)r;}
-  /* companion hold (companion.c): the first chunk after the hold fades out over its 5 ms, then the voices stop where
-     they are and silence goes out; the first chunk after the release fades in. No module: g_held stays 0, gain 1 */
+  /* companion hold (companion.c): the first chunk after the hold fades out over its 5 ms, then the voices that were
+     playing stop where they are. A voice that starts during the hold inside a module's allow window (chk_audio_allow:
+     the game's own UI sounds the module asked for) plays at full gain; any other voice that starts then waits like the
+     rest. The output is silent while no allowed voice plays (ramped over a chunk), and the first chunk after the
+     release fades in. No module: g_held stays 0, gain 1 */
   ARenderer*r=(ARenderer*)(size_t)o->u[4];
-  extern int companion_held(void); int quiet=companion_held()!=0; float g0= r->hold_quiet? 0.f : 1.f, g1= quiet? 0.f : 1.f; r->hold_quiet=(u8)quiet;
-  int frozen= g0==0 && g1==0;
+  extern int companion_held(void); extern int companion_audio_allowed(void);
+  int quiet=companion_held()!=0, settled= quiet && r->hold_quiet; r->hold_quiet=(u8)quiet;
+  int allow= quiet && companion_audio_allowed(); u32 ok_active=0;
   aroutes(r,ih,input,size);const AtSlot*at=at_frame();u32 at_active[AT_N]={0};aroute_trace(r,ih,input,size,voices,count);memset(r->samples,0,AM*24*AF*sizeof(float));u32 active=0;
   for(u32 i=0;i<count;i++){const u8*vi=voices+i*0x170;u32 id=au32(vi)&(AV-1);AVoice*v=&r->voices[id];u8 in_use=vi[9],play=vi[0xA];
     if(vi[8]){atrace_voice("new",id,v,vi,NULL);aclear(v,1);memset(v,0,sizeof *v);}
-    if(!in_use){if(v->nq){atrace_voice("unused",id,v,vi,NULL);aclear(v,1);}v->was_playing=0;}
+    u8 prevplay=v->was_playing;
+    if(!in_use){if(v->nq){atrace_voice("unused",id,v,vi,NULL);aclear(v,1);}v->was_playing=0;v->hold_ok=0;}
     else{
       u32 head=au32(vi+0x40)&3;
       for(u32 x=0;x<4;x++){int slot=(head+x)&3;const u8*wb=vi+0x60+slot*0x38;
@@ -695,7 +810,10 @@ void audio_render(SvcObj*o,const u32*ih,const u8*input,u64 size,const u8*voices,
       for(u8 n=vi[0x159];n&&v->nq;n--){apop(v);v->position=0;}
       if(play==1&&v->was_playing){atrace_voice("stop",id,v,vi,NULL);aclear(v,1);memset(v->filter,0,sizeof v->filter);}
       v->was_playing=play!=1;
-      if(play==0&&v->nq&&o->u[3]==0&&!frozen){active++;u32 rate=au32(vi+0xC);float pitch=af32(vi+0x1C),volume=af32(vi+0x20)*adam_crackle_gain(vi);if(!rate||rate>192000)rate=48000;if(!(pitch>0)||pitch>8)pitch=1;
+      if(!quiet) v->hold_ok=0;
+      else if(play==0&&!prevplay&&allow&&!v->hold_ok){ v->hold_ok=1;
+        static u32 said; if(said<8){ said++; LOG("audio: voice %u started during the companion hold: it plays\n",id); } }
+      if(play==0&&v->nq&&o->u[3]==0&&!(settled&&!v->hold_ok)){active++; if(quiet&&v->hold_ok) ok_active++;u32 rate=au32(vi+0xC);float pitch=af32(vi+0x1C),volume=af32(vi+0x20)*adam_crackle_gain(vi);if(!rate||rate>192000)rate=48000;if(!(pitch>0)||pitch>8)pitch=1;
         double*ate=NULL;if(at){int ty=at_voice_type(at,vi);volume*=g_at_gain[ty];at_active[ty]++;if(g_at_trace>0)ate=&g_at_energy[ty];}   /* [Audio] *_volume per type */
         double step=(double)rate*pitch/48000.0;u32 mix=au32(vi+0x58);if(mix>=AM)mix=0;u32 nc=r->mix[mix].valid?r->mix[mix].count:2;if(nc>24)nc=24;
         if(!r->logged_voice){r->logged_voice=1;LOG("audio: first voice %u, format %u, %u channels, %u Hz, volume %.3f, mix %u, %u buffers\n",id,vi[0xB],au32(vi+0x18),rate,volume,mix,v->nq);}
@@ -736,11 +854,14 @@ void audio_render(SvcObj*o,const u32*ih,const u8*input,u64 size,const u8*voices,
     m->gprev_ok=1;}
     if(!progressed)break;}
   aeffects(r,0);
+  float hg0= r->hold_gain_ok? r->hold_gain : 1.f, hg1= !quiet? 1.f : (settled&&ok_active)? 1.f : 0.f; r->hold_gain=hg1; r->hold_gain_ok=1;
+  float uimix[AF*2];memset(uimix,0,sizeof uimix);
+  { extern int g_opt_volume; ui_mix(uimix,quiet,(float)g_opt_volume*0.01f*(float)g_opt_effects_volume*0.01f); }   /* companion UI sounds, during a hold only */
   if(o->u[3]==0){i16 pcm[AF*2];extern int g_opt_volume;float final_volume=(r->mix[0].valid?r->mix[0].volume:1)*(float)g_opt_volume*0.01f;   /* [Audio] volume, live */float peak=0;
     {static int checked;static FILE*csv;if(!checked){checked=1;const char*e=getenv("SWR_AUDIO_MIX_CSV");if(e&&*e){csv=fopen(e,"w");if(csv)fprintf(csv,"ns,tick,active,sink_count,input,source,rms,peak\n");}}
       if(csv&&r->ticks%40==0){for(u32 ch=0;ch<r->sink_count;ch++){u32 source=r->sink_inputs[ch];if(source>=24)continue;double sum=0;float peak=0;for(int n=0;n<AF;n++){float value=r->samples[(size_t)source*AF+n]*final_volume;sum+=(double)value*value;if(fabsf(value)>peak)peak=fabsf(value);}fprintf(csv,"%llu,%llu,%u,%u,%u,%u,%.8f,%.8f\n",(unsigned long long)plat_ns(),(unsigned long long)r->ticks,active,r->sink_count,ch,source,sqrt(sum/AF),peak);}fflush(csv);}}
     for(int n=0;n<AF;n++)for(int ch=0;ch<2;ch++){float sample=g_opt_audio_mono?(astereo_sample(r,n,0,final_volume)+astereo_sample(r,n,1,final_volume))*0.5f   /* mono: the same for both */
-                                                :astereo_sample(r,n,ch,final_volume);if(!isfinite(sample))sample=0;if(g0!=1||g1!=1)sample*=g0+(g1-g0)*((float)(n+1)/AF);float absolute=fabsf(sample);if(absolute>peak)peak=absolute;if(sample>0.9999695f)sample=0.9999695f;if(sample< -1)sample= -1;pcm[n*2+ch]=(i16)lrintf(sample*32768);}
+                                                :astereo_sample(r,n,ch,final_volume);if(!isfinite(sample))sample=0;if(hg0!=1||hg1!=1)sample*=hg0+(hg1-hg0)*((float)(n+1)/AF);   /* companion hold fade */sample+=uimix[n*2+ch];float absolute=fabsf(sample);if(absolute>peak)peak=absolute;if(sample>0.9999695f)sample=0.9999695f;if(sample< -1)sample= -1;pcm[n*2+ch]=(i16)lrintf(sample*32768);}
     {int sent6=0;
 #if defined(_WIN32) && !defined(__TINYC__)
       if(g_opt_audio_51&&r->sink_count==6){i16 pcm6[AF*6];   /* audio_channels=5.1: the six sink channels as they are */

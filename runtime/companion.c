@@ -202,7 +202,12 @@ void companion_init(void){
 }
 
 void chk_hold(int on){ __atomic_store_n(&g_hold_req,!!on,__ATOMIC_RELEASE); }
-int companion_held(void){ return g_held; }            /* main.c, audio.c */
+int companion_held(void){ return g_held; }
+/* ABI 3: the module's allow window for new voices during a hold (audio.c): only voices that start before it ends play */
+static volatile u64 g_audio_allow_until;
+void chk_ui_sound(const char* name, int play){ extern void audio_ui_sound(const char*,int); if(g_chk_frame) audio_ui_sound(name,play); }   /* audio.c */
+void chk_audio_allow(uint32_t ms){ if(ms>2000) ms=2000; __atomic_store_n(&g_audio_allow_until,plat_ns()+(u64)ms*1000000ull,__ATOMIC_RELEASE); }
+int companion_audio_allowed(void){ return g_chk_frame && plat_ns()<__atomic_load_n(&g_audio_allow_until,__ATOMIC_ACQUIRE); }            /* main.c, audio.c */
 int companion_overlay_on(void){ return g_overlay; }   /* dread_ui/ov.cpp, the GPU thread at each present */
 
 /* backend_x11.c video_poll, the input thread, every controller poll: phys and the sticks as the player holds them;
