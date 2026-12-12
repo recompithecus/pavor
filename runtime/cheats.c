@@ -353,10 +353,10 @@ static void freecam_tick(void){
   float sp=300.f*dt; int l3=(g_pad.buttons&0x10)!=0;
   if(!turn){ if(l3) off[2]-=ry*sp; else { off[0]+=rx*sp; off[1]+=ry*sp; } return; }
   if(l3){ float a=turn[0]+rx*1.6f*dt; if(a>3.14159265f) a-=6.2831853f; if(a<-3.14159265f) a+=6.2831853f; turn[0]=a;   /* ~90 deg/s */
-    float t=turn[1]+ry*1.2f*dt; if(t>1.5f) t=1.5f; if(t<-1.5f) t=-1.5f; turn[1]=t; }
+    float t=turn[1]-ry*1.2f*dt; if(t>1.5f) t=1.5f; if(t<-1.5f) t=-1.5f; turn[1]=t; }   /* stick up looks up */
   else { float c=cosf(turn[0]), s=sinf(turn[0]); off[0]+=rx*sp*c; off[2]+=rx*sp*s; off[1]+=ry*sp; }
   float z=((g_pad.buttons&0x200)? 1.f : 0.f)-((g_pad.buttons&0x100)? 1.f : 0.f);   /* ZR closer, ZL farther */
-  turn[2]+=z*sp*1.5f; }
+  float d=turn[2]+z*dt; if(d>2.5f) d=2.5f; if(d<-2.f) d=-2.f; turn[2]=d; }   /* distance x e^-d: 1/12 .. 7x the game's */
 
 void cheats_tick(void){
   if(g_swr_damage && *g_swr_damage!=g_damage_pct){ *g_swr_damage=g_damage_pct; LOG("cheats: damage taken %d%%\n",g_damage_pct); }
