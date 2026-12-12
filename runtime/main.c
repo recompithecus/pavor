@@ -811,6 +811,14 @@ u64 pace_period_ns(int pf){ if(pf<30 || pf>240) pf=60; return 1000000000ull/(u64
 void* g_code_mod;   /* the loaded game code module */
 static const volatile int* g_particle_pool;   /* swr_particle_pool in a patched code DLL: the game's particle vertex-buffer
                                                  pool size, set when the game makes the pool (1024 or 2048) */
+static const volatile int* g_slowmo_native;   /* swr_slowmo_native in a patched code DLL (code_043.c, 2026-12-12) */
+/* Game code with the native slow-motion patches (the game's 1 ms step thresholds and the E.M.M.I. contact grab work at any
+   frame rate): above 60 FPS and with no cap, slow motion stays at the cap. MEASURED (lockstep, E.M.M.I. slide save, owner
+   inputs, no pacing): 60, 240 and 360 escape the slide alike (end x 21057.5-21057.9), grab and counter as at 60.
+   SWR_NO_DT_NATIVE=1 (the patches off) keeps the 60 FPS pacing. Caps below 60 keep it too (#39). */
+static int slowmo_native(int f){
+  static int nodt=-1; if(nodt<0) nodt=getenv("SWR_NO_DT_NATIVE")!=NULL;
+  return g_slowmo_native && *g_slowmo_native && !nodt && (f>60 || f==0); }
 static void pace_update(void){
   static int off=-1; if(off<0) off=getenv("SWR_NO_SLOWMO_60")!=NULL;
   int f=g_opt_fps;
@@ -847,8 +855,8 @@ static void pace_update(void){
       int st= kind==2 || (kind==1 && (hp60 || (f>0 && f<60)))? 2 : kind;
       if(st!=was){ was=st;
         if(st==1) LOG("hit pause on (time scale %.3f): staying at the frame cap\n",s);
-        else LOG("slow motion %s (time scale %.3f): pacing at %d FPS\n",st?"on":"ended",s,st?60:f); }
-      if(st==2) f=60; } }
+        else LOG("slow motion %s (time scale %.3f): pacing at %d FPS\n",st?"on":"ended",s,st && !slowmo_native(f)? 60 : f); }
+      if(st==2 && !slowmo_native(f)) f=60; } }
   /* A video the game fast-forwards (a button held on the title screen or in a story video): 2x on the console, but the
      game asks for its pictures faster the more often it runs, so 4x at 144 FPS (#93). Paced at 60 while it lasts
      (host1x.c vp9video.inc v9_rate_note). SWR_NO_VIDEO_FF_60=1 = old behaviour (tests) */
@@ -979,6 +987,8 @@ static int load_code(void){
   g_code_mod=h;
   g_particle_pool=(const volatile int*)plat_dl_sym(h,"swr_particle_pool");
   if(g_particle_pool) LOG("code: particle pool size from the game patch\n");
+  g_slowmo_native=(const volatile int*)plat_dl_sym(h,"swr_slowmo_native");
+  if(g_slowmo_native) LOG("code: native slow motion (no 60 FPS pacing above 60)\n");
 #if defined(_WIN32)
   { /* tell gcc from tcc builds by the PE linker version (ld 2.x vs tcc 6.0). tcc code is a lot slower */
     const u8* b=(const u8*)h; u32 lf; memcpy(&lf,b+0x3C,4); u8 mj=b[lf+24+2], mn=b[lf+24+3];
