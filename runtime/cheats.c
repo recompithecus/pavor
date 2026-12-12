@@ -334,18 +334,28 @@ static void aeion_watch(u64 guest){ (void)guest; }
 #endif
 
 /* main loop, every frame: runs the VM at 12 Hz */
-/* Free camera (the game patch in code_014.c adds swr_cam_off to the camera): every frame, the right stick moves it at
-   up to 300 game units a second (a save room is about 1500 wide); with L3 held, up/down moves it closer/farther. The
-   offset goes back to 0 when the cheat is off */
+/* Free camera (the game patch in code_014.c moves the camera by swr_cam_off and turns it by swr_cam_turn): every frame
+   the right stick moves it at up to 300 game units a second (a save room is about 1500 wide), sideways along the turned
+   view; with L3 held the right stick turns it around what it looks at (left/right all the way round, up/down tilts it);
+   ZR / ZL move it closer / farther. Game code from before the turning patch has no swr_cam_turn: then L3 + up/down moves
+   closer / farther as before. Everything goes back to 0 when the cheat is off */
 static void freecam_tick(void){
-  static volatile f32* off; static int tried; static u64 last; u64 now=plat_ns();
-  if(!tried){ tried=1; extern void* g_code_mod; if(g_code_mod) off=(volatile f32*)plat_dl_sym(g_code_mod,"swr_cam_off"); }
+  static volatile f32 *off, *turn; static int tried; static u64 last; u64 now=plat_ns();
+  if(!tried){ tried=1; extern void* g_code_mod;
+    if(g_code_mod && (off=(volatile f32*)plat_dl_sym(g_code_mod,"swr_cam_off"))){
+      turn=(volatile f32*)plat_dl_sym(g_code_mod,"swr_cam_turn");
+      LOG("cheats: free camera %s\n",turn? "with turning (360)" : "without turning (older game code)"); } }
   if(!off || !g_swr_cheats){ last=now; return; }
   float dt= last? (float)((now-last)/1e9) : 0.f; last=now; if(dt>0.1f) dt=0.1f;
-  if(!(*g_swr_cheats&CB_FREECAM)){ off[0]=off[1]=off[2]=0; return; }
+  if(!(*g_swr_cheats&CB_FREECAM)){ off[0]=off[1]=off[2]=0; if(turn) turn[0]=turn[1]=turn[2]=0; return; }
   float rx=g_pad.rx/32767.f, ry=g_pad.ry/32767.f; if(rx*rx+ry*ry<0.04f) rx=ry=0;   /* small dead zone */
-  float sp=300.f*dt;
-  if(g_pad.buttons&0x10) off[2]-=ry*sp; else { off[0]+=rx*sp; off[1]+=ry*sp; } }
+  float sp=300.f*dt; int l3=(g_pad.buttons&0x10)!=0;
+  if(!turn){ if(l3) off[2]-=ry*sp; else { off[0]+=rx*sp; off[1]+=ry*sp; } return; }
+  if(l3){ float a=turn[0]+rx*1.6f*dt; if(a>3.14159265f) a-=6.2831853f; if(a<-3.14159265f) a+=6.2831853f; turn[0]=a;   /* ~90 deg/s */
+    float t=turn[1]+ry*1.2f*dt; if(t>1.5f) t=1.5f; if(t<-1.5f) t=-1.5f; turn[1]=t; }
+  else { float c=cosf(turn[0]), s=sinf(turn[0]); off[0]+=rx*sp*c; off[2]+=rx*sp*s; off[1]+=ry*sp; }
+  float z=((g_pad.buttons&0x200)? 1.f : 0.f)-((g_pad.buttons&0x100)? 1.f : 0.f);   /* ZR closer, ZL farther */
+  turn[2]+=z*sp*1.5f; }
 
 void cheats_tick(void){
   if(g_swr_damage && *g_swr_damage!=g_damage_pct){ *g_swr_damage=g_damage_pct; LOG("cheats: damage taken %d%%\n",g_damage_pct); }
