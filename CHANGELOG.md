@@ -32,6 +32,8 @@ Contributed by [@simonwjackson](https://github.com/simonwjackson) ([#103] to [#1
 - **A folder flag for each kind of file**: `--saves-dir`, `--settings-dir`, `--cache-dir`, `--logs-dir`,
   `--game-dir`, `--runtime-dir`, `--user-dir` (also as `SWR_*_DIR` variables) and `--paths`. Nothing moves unless a
   flag or variable is set ([#130]).
+- **Free camera turns all the way around**: hold L3 and use the right stick to turn the camera around what it looks
+  at or tilt it; ZR moves it closer, ZL farther. Installs rebuild their game code once.
 
 ### Code mods
 Contributed by [@anarqz](https://github.com/anarqz) ([#118]), for mods such as online co-op.

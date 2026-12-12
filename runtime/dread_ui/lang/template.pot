@@ -3255,7 +3255,7 @@ msgid "Free camera"
 msgstr ""
 
 #: cheats.c:20
-msgid "The right stick moves the camera around (hold L3 and push up or down to move it closer or farther). Samus still plays as usual. Turn it off to bring the camera back."
+msgid "The right stick moves the camera around. Hold L3 and use the right stick to turn it all the way around or tilt it; ZR brings it closer and ZL moves it farther away. Samus still plays as usual. Turn it off to bring the camera back."
 msgstr ""
 
 #: cheats.c:22

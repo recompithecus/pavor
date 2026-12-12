@@ -3257,8 +3257,8 @@ msgid "Free camera"
 msgstr "Caméra libre"
 
 #: cheats.c:20
-msgid "The right stick moves the camera around (hold L3 and push up or down to move it closer or farther). Samus still plays as usual. Turn it off to bring the camera back."
-msgstr "Le stick droit déplace la caméra (maintenez L3 et poussez vers le haut ou le bas pour la rapprocher ou l'éloigner). Samus se joue normalement. Désactivez-la pour remettre la caméra en place."
+msgid "The right stick moves the camera around. Hold L3 and use the right stick to turn it all the way around or tilt it; ZR brings it closer and ZL moves it farther away. Samus still plays as usual. Turn it off to bring the camera back."
+msgstr "Le stick droit déplace la caméra. Maintenez L3 et utilisez le stick droit pour la faire tourner complètement ou l'incliner ; ZR la rapproche et ZL l'éloigne. Samus se joue normalement. Désactivez-la pour remettre la caméra en place."
 
 #: cheats.c:22
 msgid "Moon jump"

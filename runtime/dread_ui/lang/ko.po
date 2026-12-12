@@ -3257,8 +3257,8 @@ msgid "Free camera"
 msgstr "자유 카메라"
 
 #: cheats.c:20
-msgid "The right stick moves the camera around (hold L3 and push up or down to move it closer or farther). Samus still plays as usual. Turn it off to bring the camera back."
-msgstr "오른쪽 스틱으로 카메라를 움직입니다(L3를 누른 채 위나 아래로 밀면 가까이 / 멀리). 사무스는 평소대로 조작할 수 있습니다. 끄면 카메라가 돌아옵니다."
+msgid "The right stick moves the camera around. Hold L3 and use the right stick to turn it all the way around or tilt it; ZR brings it closer and ZL moves it farther away. Samus still plays as usual. Turn it off to bring the camera back."
+msgstr "오른쪽 스틱으로 카메라를 움직입니다. L3를 누른 채 오른쪽 스틱으로 한 바퀴 돌리거나 기울일 수 있고, ZR로 가까이, ZL로 멀리 보냅니다. 사무스는 평소대로 조작할 수 있습니다. 끄면 카메라가 돌아옵니다."
 
 #: cheats.c:22
 msgid "Moon jump"
